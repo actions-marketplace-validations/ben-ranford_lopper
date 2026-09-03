@@ -2,13 +2,16 @@ package jvm
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ben-ranford/lopper/internal/lang/shared"
 	"github.com/ben-ranford/lopper/internal/language"
+	"github.com/ben-ranford/lopper/internal/report"
 	"github.com/ben-ranford/lopper/internal/testutil"
 )
 
@@ -19,6 +22,7 @@ const (
 	testFileMainKT         = "Main.kt"
 	errDetectFmt           = "detect: %v"
 	errAnalyseFmt          = "analyse: %v"
+	errSymlinkFmt          = "symlink not supported: %v"
 )
 
 func TestAdapterDetectWithGradleAndJava(t *testing.T) {
@@ -92,28 +96,16 @@ func TestAdapterAnalyseDependencyFromMavenDependencyManagement(t *testing.T) {
 	testutil.MustWriteFile(t, filepath.Join(repo, "src", "test", "java", "ManagedExampleTest.java"), `
 import org.junit.jupiter.api.Test;
 
-class ManagedExampleTest {
-  @Test
-  void runs() {}
-}
-`)
+	class ManagedExampleTest {
+	  @Test
+	  void runs() {}
+	}
+	`)
 
-	reportData, err := NewAdapter().Analyse(context.Background(), language.Request{
-		RepoPath:   repo,
-		Dependency: "junit-jupiter-api",
-	})
-	if err != nil {
-		t.Fatalf(errAnalyseFmt, err)
-	}
-	if len(reportData.Dependencies) != 1 {
-		t.Fatalf("expected one dependency report, got %d", len(reportData.Dependencies))
-	}
-	if reportData.Dependencies[0].UsedExportsCount == 0 {
-		t.Fatalf("expected managed Maven dependency usage to be recorded")
-	}
-	if strings.Contains(strings.Join(reportData.Warnings, "\n"), "unable to resolve managed Maven version") {
-		t.Fatalf("did not expect managed-version warning, got %#v", reportData.Warnings)
-	}
+	req := language.Request{RepoPath: repo, Dependency: "junit-jupiter-api"}
+	unexpectedWarning := "unable to resolve managed Maven version"
+	usageFailure := "expected managed Maven dependency usage to be recorded"
+	assertSingleUsedDependencyReportWithoutWarning(t, req, unexpectedWarning, usageFailure)
 }
 
 func TestAdapterAnalyseTopN(t *testing.T) {
@@ -166,26 +158,67 @@ dependencies {
 	testutil.MustWriteFile(t, filepath.Join(repo, "src", "main", "kotlin", testFileMainKT), `
 import okhttp3.OkHttpClient
 
+	fun run() {
+	  OkHttpClient()
+	}
+	`)
+
+	req := language.Request{RepoPath: repo, Dependency: "okhttp"}
+	unexpectedWarning := "unable to resolve Gradle version catalog"
+	usageFailure := "expected catalog-backed dependency usage to be recorded"
+	assertSingleUsedDependencyReportWithoutWarning(t, req, unexpectedWarning, usageFailure)
+}
+
+func TestAdapterAnalyseDependencyNormalizesEscapedKotlinPackageLookup(t *testing.T) {
+	repo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, testFileBuildGradleKTS), `
+dependencies {
+  implementation("com.example.when:widgets:1.0.0")
+}
+`)
+	testutil.MustWriteFile(t, filepath.Join(repo, "src", "main", "kotlin", testFileMainKT), `
+package app.consumer
+
+import com.example.`+"`when`"+`.Widget
+
 fun run() {
-  OkHttpClient()
+  Widget()
 }
 `)
 
-	reportData, err := NewAdapter().Analyse(context.Background(), language.Request{
-		RepoPath:   repo,
-		Dependency: "okhttp",
-	})
-	if err != nil {
-		t.Fatalf(errAnalyseFmt, err)
+	reportData := analyseJVMReport(t, language.Request{RepoPath: repo, Dependency: "widgets"})
+	assertSingleDependencyUsage(t, reportData.Dependencies, "widgets", "expected escaped Kotlin package segment to resolve to declared dependency")
+	dependency := reportData.Dependencies[0]
+	if len(dependency.UsedImports) != 1 {
+		t.Fatalf("expected one used import, got %#v", dependency.UsedImports)
 	}
+	if dependency.UsedImports[0].Module != "com.example.`when`.Widget" {
+		t.Fatalf("expected report module to preserve source spelling, got %#v", dependency.UsedImports[0])
+	}
+}
+
+func TestAdapterTopNNormalizesEscapedKotlinFallbackDependency(t *testing.T) {
+	repo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, "src", "main", "kotlin", testFileMainKT), `
+package app.consumer
+
+import custom.`+"`when`"+`.Widget
+
+fun run() {
+  Widget()
+}
+`)
+
+	reportData := analyseJVMReport(t, language.Request{RepoPath: repo, TopN: 5})
 	if len(reportData.Dependencies) != 1 {
-		t.Fatalf("expected one dependency report, got %d", len(reportData.Dependencies))
+		t.Fatalf("expected one fallback dependency report, got %#v", reportData.Dependencies)
 	}
-	if reportData.Dependencies[0].UsedExportsCount == 0 {
-		t.Fatalf("expected catalog-backed dependency usage to be recorded")
+	dependency := reportData.Dependencies[0]
+	if dependency.Name != "custom.when" || dependency.UsedExportsCount == 0 {
+		t.Fatalf("expected normalized fallback dependency usage, got %#v", dependency)
 	}
-	if strings.Contains(strings.Join(reportData.Warnings, "\n"), "unable to resolve Gradle version catalog") {
-		t.Fatalf("did not expect unresolved catalog warning, got %#v", reportData.Warnings)
+	if len(dependency.UsedImports) != 1 || dependency.UsedImports[0].Module != "custom.`when`.Widget" {
+		t.Fatalf("expected fallback import report to preserve source spelling, got %#v", dependency.UsedImports)
 	}
 }
 
@@ -231,6 +264,216 @@ func TestAdapterDetectWithMixedGradleMavenKotlinModules(t *testing.T) {
 	}
 }
 
+func TestAdapterDetectRejectsEscapingSymlinkSignals(t *testing.T) {
+	t.Run("root gradle symlink", func(t *testing.T) {
+		repo := t.TempDir()
+		outside := filepath.Join(t.TempDir(), buildGradleName)
+		testutil.MustWriteFile(t, outside, "dependencies { implementation 'org.junit.jupiter:junit-jupiter-api:5.10.0' }\n")
+		if err := os.Symlink(outside, filepath.Join(repo, buildGradleName)); err != nil {
+			t.Skipf(errSymlinkFmt, err)
+		}
+
+		detection, err := NewAdapter().DetectWithConfidence(context.Background(), repo)
+		if err != nil {
+			t.Fatalf(errDetectFmt, err)
+		}
+		if detection.Matched {
+			t.Fatalf("expected escaping build.gradle symlink to be ignored, got %#v", detection)
+		}
+	})
+
+	t.Run("source symlink", func(t *testing.T) {
+		repo := t.TempDir()
+		outside := filepath.Join(t.TempDir(), testFileAppJava)
+		testutil.MustWriteFile(t, outside, "class App {}\n")
+		sourceLink := filepath.Join(repo, "src", "main", "java", testFileAppJava)
+		if err := os.MkdirAll(filepath.Dir(sourceLink), 0o755); err != nil {
+			t.Fatalf("mkdir source dir: %v", err)
+		}
+		if err := os.Symlink(outside, sourceLink); err != nil {
+			t.Skipf(errSymlinkFmt, err)
+		}
+
+		detection, err := NewAdapter().DetectWithConfidence(context.Background(), repo)
+		if err != nil {
+			t.Fatalf(errDetectFmt, err)
+		}
+		if detection.Matched {
+			t.Fatalf("expected escaping source symlink to be ignored, got %#v", detection)
+		}
+	})
+}
+
+func TestAdapterAnalyseSkipsOversizedGradleManifest(t *testing.T) {
+	repo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, buildGradleName), strings.Repeat("a", maxScannableJVMBuildFile+1))
+	testutil.MustWriteFile(t, filepath.Join(repo, "src", "main", "java", testFileAppJava), "class App {}\n")
+
+	reportData, err := NewAdapter().Analyse(context.Background(), language.Request{
+		RepoPath: repo,
+		TopN:     1,
+	})
+	if err != nil {
+		t.Fatalf(errAnalyseFmt, err)
+	}
+	warnings := strings.Join(reportData.Warnings, "\n")
+	if !strings.Contains(warnings, "unable to read build.gradle: "+safeReadTooLargeMessage()) {
+		t.Fatalf("expected oversized build warning, got %#v", reportData.Warnings)
+	}
+	if !strings.Contains(warnings, "no JVM dependencies discovered") {
+		t.Fatalf("expected dependency-discovery warning after oversized build skip, got %#v", reportData.Warnings)
+	}
+}
+
+func TestAdapterAnalyseSkipsOversizedGradleCatalogInputs(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		oversized   string
+		warningText string
+	}{
+		{
+			name:        "oversized settings.gradle.kts",
+			oversized:   "settings.gradle.kts",
+			warningText: "unable to read settings.gradle.kts: file exceeds size limit",
+		},
+		{
+			name:        "oversized gradle/libs.versions.toml",
+			oversized:   filepath.Join("gradle", "libs.versions.toml"),
+			warningText: "unable to read gradle/libs.versions.toml: file exceeds size limit",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			testutil.MustWriteFile(t, filepath.Join(repo, buildGradleKTSName), `
+dependencies {
+  implementation("com.squareup.okhttp3:okhttp:4.12.0")
+}
+`)
+			testutil.MustWriteFile(t, filepath.Join(repo, tc.oversized), strings.Repeat("a", shared.GradleManifestByteLimit+1))
+			testutil.MustWriteFile(t, filepath.Join(repo, "src", "main", "kotlin", testFileMainKT), `
+import okhttp3.OkHttpClient
+fun runClient() { OkHttpClient() }
+`)
+
+			reportData := analyseJVMReport(t, language.Request{RepoPath: repo, TopN: 5})
+			if !strings.Contains(strings.Join(reportData.Warnings, "\n"), tc.warningText) {
+				t.Fatalf("expected oversized manifest warning, got %#v", reportData.Warnings)
+			}
+			assertSingleDependencyUsage(t, reportData.Dependencies, "okhttp", "expected direct Gradle dependency analysis to continue")
+		})
+	}
+}
+
+func safeReadTooLargeMessage() string {
+	return "file exceeds size limit"
+}
+
+func TestJVMSourceScanSkipsOversizedFiles(t *testing.T) {
+	repo := t.TempDir()
+	writeJVMPomFile(t, repo, `
+<project>
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter-api</artifactId>
+      <version>5.10.0</version>
+    </dependency>
+  </dependencies>
+</project>
+`)
+	largeSource := filepath.Join(repo, "src", "main", "java", testFileAppJava)
+	testutil.MustWriteFile(t, largeSource, strings.Repeat("a", maxScannableJVMSourceFile+1))
+
+	result, err := scanRepo(context.Background(), repo, map[string]string{}, map[string]string{})
+	if err != nil {
+		t.Fatalf("scan repo: %v", err)
+	}
+	if len(result.Files) != 0 {
+		t.Fatalf("expected oversized source to be skipped, got %#v", result.Files)
+	}
+	if !strings.Contains(strings.Join(result.Warnings, "\n"), "skipped 1 large JVM file(s) above") {
+		t.Fatalf("expected oversized-source warning, got %#v", result.Warnings)
+	}
+}
+
+func TestJVMGuardedReadsRejectEscapingSymlinks(t *testing.T) {
+	repo := t.TempDir()
+	outsideDir := t.TempDir()
+
+	outsideGradle := filepath.Join(outsideDir, buildGradleName)
+	testutil.MustWriteFile(t, outsideGradle, "dependencies { implementation 'org.junit.jupiter:junit-jupiter-api:5.10.0' }\n")
+	if err := os.Symlink(outsideGradle, filepath.Join(repo, buildGradleName)); err != nil {
+		t.Skipf(errSymlinkFmt, err)
+	}
+	_, warnings := parseGradleDependenciesWithWarnings(repo)
+	if len(warnings) == 0 || !strings.Contains(strings.Join(warnings, "\n"), buildGradleName) {
+		t.Fatalf("expected escaping build.gradle symlink warning, got %#v", warnings)
+	}
+}
+
+func TestAdapterAnalyseSkipsEscapingSourceSymlinkWithoutConsumingExternalContent(t *testing.T) {
+	repo := t.TempDir()
+	outsideDir := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, buildGradleKTSName), `
+dependencies {
+  implementation("org.junit.jupiter:junit-jupiter-api:5.10.0")
+  implementation("com.outside:secret:1.0.0")
+}
+`)
+	testutil.MustWriteFile(t, filepath.Join(repo, "src", "main", "java", testFileAppJava), `
+import org.junit.jupiter.api.Assertions;
+class App { void run() { Assertions.assertTrue(true); } }
+`)
+	outsideSource := filepath.Join(outsideDir, "Outside.java")
+	testutil.MustWriteFile(t, outsideSource, `
+import com.outside.SecretApi;
+class Outside { void use() { SecretApi.call(); } }
+`)
+	sourceLink := filepath.Join(repo, "src", "main", "java", "Outside.java")
+	if err := os.Symlink(outsideSource, sourceLink); err != nil {
+		t.Skipf(errSymlinkFmt, err)
+	}
+
+	adapter := NewAdapter()
+	first := analyseJVMReportTwiceAndRequireStableDependencies(t, adapter, language.Request{RepoPath: repo, TopN: 10})
+
+	warnings := strings.Join(first.Warnings, "\n")
+	if !strings.Contains(warnings, "skipped JVM source symlink src/main/java/Outside.java") {
+		t.Fatalf("expected source symlink skip warning, got %#v", first.Warnings)
+	}
+	if !strings.Contains(warnings, "skipped 1 unreadable or untrusted JVM source symlink(s)") {
+		t.Fatalf("expected source symlink skip counter, got %#v", first.Warnings)
+	}
+
+	usageByDep := map[string]int{}
+	for _, dependency := range first.Dependencies {
+		usageByDep[dependency.Name] = dependency.UsedExportsCount
+	}
+	if usageByDep["junit-jupiter-api"] == 0 {
+		t.Fatalf("expected in-repo dependency usage to be preserved, got %#v", first.Dependencies)
+	}
+	if usageByDep["secret"] != 0 {
+		t.Fatalf("expected escaping source symlink content to be ignored, got %#v", first.Dependencies)
+	}
+}
+
+func TestJVMSourceReadEmptyRepoPathStillBoundsLargeFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), testFileAppJava)
+	testutil.MustWriteFile(t, path, strings.Repeat("a", maxScannableJVMSourceFile+1))
+
+	result := &scanResult{}
+	err := scanJVMSourceFile("", path, nil, nil, result)
+	if err != nil {
+		t.Fatalf("expected bounded empty-root source scan to skip, got %v", err)
+	}
+	if len(result.Files) != 0 {
+		t.Fatalf("expected no scanned files from oversized empty-root source")
+	}
+	if result.SkippedLargeFiles != 1 {
+		t.Fatalf("expected one skipped large file, got %#v", result)
+	}
+}
+
 func TestAdapterAnalyseMixedJavaKotlinStableReporting(t *testing.T) {
 	repo := t.TempDir()
 	testutil.MustWriteFile(t, filepath.Join(repo, testFileBuildGradleKTS), `
@@ -249,18 +492,7 @@ fun runClient() { Client() }
 `)
 
 	adapter := NewAdapter()
-	first, err := adapter.Analyse(context.Background(), language.Request{RepoPath: repo, TopN: 10})
-	if err != nil {
-		t.Fatalf("analyse first pass: %v", err)
-	}
-	second, err := adapter.Analyse(context.Background(), language.Request{RepoPath: repo, TopN: 10})
-	if err != nil {
-		t.Fatalf("analyse second pass: %v", err)
-	}
-
-	if !reflect.DeepEqual(first.Dependencies, second.Dependencies) {
-		t.Fatalf("expected stable dependency reporting across runs")
-	}
+	first := analyseJVMReportTwiceAndRequireStableDependencies(t, adapter, language.Request{RepoPath: repo, TopN: 10})
 	names := make([]string, 0, len(first.Dependencies))
 	okhttpUsed := false
 	for _, dependency := range first.Dependencies {
@@ -288,5 +520,81 @@ func TestSourceLayoutModuleRootUsesInnermostSourceLayout(t *testing.T) {
 	want := filepath.Join(string(filepath.Separator), "tmp", "src", "workspace", "repo", "module")
 	if got := sourceLayoutModuleRoot(path); got != want {
 		t.Fatalf("unexpected source layout root: got %q want %q", got, want)
+	}
+}
+
+func TestSourceLayoutModuleRootStaysWithinRepository(t *testing.T) {
+	repo := t.TempDir()
+	moduleRoot := filepath.Join(repo, "module")
+	testutil.MustWriteFile(t, filepath.Join(moduleRoot, "src", "main", "java", testFileAppJava), "class App {}\n")
+
+	detection, err := NewAdapter().DetectWithConfidence(context.Background(), repo)
+	if err != nil {
+		t.Fatalf(errDetectFmt, err)
+	}
+	if !detection.Matched || len(detection.Roots) != 1 || detection.Roots[0] != moduleRoot {
+		t.Fatalf("expected source-layout module root %q, got %#v", moduleRoot, detection)
+	}
+}
+
+func TestAdapterDetectConfinesAbsoluteSourceLayoutAncestor(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "src", "main", "java", "repository")
+	testutil.MustWriteFile(t, filepath.Join(repo, "module", testFileAppJava), "class App {}\n")
+
+	detection, err := NewAdapter().DetectWithConfidence(context.Background(), repo)
+	if err != nil {
+		t.Fatalf(errDetectFmt, err)
+	}
+	if !detection.Matched || len(detection.Roots) != 1 || detection.Roots[0] != repo {
+		t.Fatalf("expected fallback root to remain confined to repository, got %#v", detection)
+	}
+}
+
+func analyseJVMReport(t *testing.T, req language.Request) report.Result {
+	t.Helper()
+
+	reportData, err := NewAdapter().Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf(errAnalyseFmt, err)
+	}
+	return reportData
+}
+
+func analyseJVMReportTwiceAndRequireStableDependencies(t *testing.T, adapter *Adapter, req language.Request) report.Result {
+	t.Helper()
+
+	first, err := adapter.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("analyse first pass: %v", err)
+	}
+	second, err := adapter.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("analyse second pass: %v", err)
+	}
+	if !reflect.DeepEqual(first.Dependencies, second.Dependencies) {
+		t.Fatalf("expected stable dependency reporting across runs")
+	}
+	return first
+}
+
+func assertSingleUsedDependencyReportWithoutWarning(t *testing.T, req language.Request, unexpectedWarning, usageFailure string) {
+	t.Helper()
+
+	reportData := analyseJVMReport(t, req)
+	assertSingleDependencyUsage(t, reportData.Dependencies, req.Dependency, usageFailure)
+	if strings.Contains(strings.Join(reportData.Warnings, "\n"), unexpectedWarning) {
+		t.Fatalf("did not expect %q warning, got %#v", unexpectedWarning, reportData.Warnings)
+	}
+}
+
+func assertSingleDependencyUsage(t *testing.T, dependencies []report.DependencyReport, wantName, failureMessage string) {
+	t.Helper()
+
+	if len(dependencies) != 1 {
+		t.Fatalf("expected one dependency report, got %d", len(dependencies))
+	}
+	if dependencies[0].Name != wantName || dependencies[0].UsedExportsCount == 0 {
+		t.Fatalf("%s, got %#v", failureMessage, dependencies)
 	}
 }

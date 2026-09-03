@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ben-ranford/lopper/internal/language"
@@ -39,6 +40,101 @@ func TestHelperFunctions(t *testing.T) {
 	}
 	if normalizeScopeMode("REPO") != ScopeModeRepo {
 		t.Fatalf("expected repo scope mode normalization")
+	}
+}
+
+func TestNormalizeCandidateRootConfinesPathsToRepo(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	outside := filepath.Join(base, "outside")
+	valid := filepath.Join(repo, "app")
+	if err := os.MkdirAll(valid, 0o755); err != nil {
+		t.Fatalf("mkdir valid root: %v", err)
+	}
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatalf("mkdir outside root: %v", err)
+	}
+
+	if got := normalizeCandidateRoot(repo, valid); got != valid {
+		t.Fatalf("expected in-repo absolute root preserved, got %q want %q", got, valid)
+	}
+	if got := normalizeCandidateRoot(repo, filepath.Join("app", "..", "app")); got != valid {
+		t.Fatalf("expected in-repo relative root cleaned, got %q want %q", got, valid)
+	}
+	if got := normalizeCandidateRoot(repo, filepath.Join("..", "outside")); got != "" {
+		t.Fatalf("expected traversal candidate root rejection, got %q", got)
+	}
+	if got := normalizeCandidateRoot(repo, outside); got != "" {
+		t.Fatalf("expected outside absolute root rejection, got %q", got)
+	}
+
+	link := filepath.Join(repo, "linked-outside")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if got := normalizeCandidateRoot(repo, link); got != "" {
+		t.Fatalf("expected symlink escape root rejection, got %q", got)
+	}
+}
+
+func TestRunCandidateOnRootsConfinesKotlinAndroidRootsToRepo(t *testing.T) {
+	base := t.TempDir()
+	repo := filepath.Join(base, "repo")
+	validRoot := filepath.Join(repo, "app")
+	outsideRoot := filepath.Join(base, "outside")
+	if err := os.MkdirAll(validRoot, 0o755); err != nil {
+		t.Fatalf("mkdir valid root: %v", err)
+	}
+	if err := os.MkdirAll(outsideRoot, 0o755); err != nil {
+		t.Fatalf("mkdir outside root: %v", err)
+	}
+	linkedOutside := filepath.Join(repo, "linked-outside")
+	if err := os.Symlink(outsideRoot, linkedOutside); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	calledRoots := make([]string, 0, 1)
+	candidate := language.Candidate{
+		Adapter: &testServiceAdapter{
+			id: kotlinAndroidLanguageID,
+			analyseFn: func(_ context.Context, req language.Request) (report.Report, error) {
+				calledRoots = append(calledRoots, req.RepoPath)
+				return report.Report{
+					Dependencies: []report.DependencyReport{{Name: "core-ktx"}},
+				}, nil
+			},
+		},
+		Detection: language.Detection{
+			Matched: true,
+			Roots: []string{
+				validRoot,
+				outsideRoot,
+				filepath.Join("..", "outside"),
+				linkedOutside,
+			},
+		},
+	}
+
+	reports, warnings, analyzedRoots, err := (&Service{}).runCandidateOnRoots(context.Background(), Request{RepoPath: repo, Language: kotlinAndroidLanguageID}, repo, candidate, nil)
+	if err != nil {
+		t.Fatalf("runCandidateOnRoots: %v", err)
+	}
+	if len(reports) != 1 {
+		t.Fatalf("expected one report from in-repo Kotlin Android root, got %d", len(reports))
+	}
+	if len(calledRoots) != 1 || calledRoots[0] != validRoot {
+		t.Fatalf("expected only in-repo Kotlin Android root analysed, got %#v", calledRoots)
+	}
+	if len(analyzedRoots) != 1 || analyzedRoots[0] != validRoot {
+		t.Fatalf("expected only trusted analyzed root, got %#v", analyzedRoots)
+	}
+	if len(warnings) != 3 {
+		t.Fatalf("expected three candidate-root boundary warnings, got %#v", warnings)
+	}
+	for _, warning := range warnings {
+		if !strings.Contains(warning, "outside repo boundary") {
+			t.Fatalf("expected repo-boundary warning, got %q", warning)
+		}
 	}
 }
 
@@ -108,6 +204,10 @@ func TestChangedRootsHandlesRelativeRootsAndNoChangedFiles(t *testing.T) {
 	if empty := changedRoots([]string{relativeRoot}, repo, nil); len(empty) != 0 {
 		t.Fatalf("expected no changed files to select no roots, got %#v", empty)
 	}
+
+	if empty := changedRoots(nil, repo, []string{"packages/a/src/index.ts"}); len(empty) != 0 {
+		t.Fatalf("expected no roots to select no changed roots, got %#v", empty)
+	}
 }
 
 func TestAppendChangedRootAncestorsDeduplicatesIndexedRoots(t *testing.T) {
@@ -173,6 +273,10 @@ func TestRootContainsFileAndUniqueSortedEdges(t *testing.T) {
 	if len(got) != 2 || got[0] != "a" || got[1] != "b" {
 		t.Fatalf("unexpected uniqueSorted output: %#v", got)
 	}
+
+	if rootContainsFile(root, "\x00") {
+		t.Fatalf("expected invalid file path to be excluded")
+	}
 }
 
 func TestRemapAnalyzedRoots(t *testing.T) {
@@ -193,8 +297,9 @@ func TestRemapAnalyzedRoots(t *testing.T) {
 
 func TestAdjustRelativeLocationsAndLanguage(t *testing.T) {
 	deps := []report.DependencyReport{{
-		UsedImports:   []report.ImportUse{{Locations: []report.Location{{File: "src/main.js", Line: 1}}}},
-		UnusedImports: []report.ImportUse{{Locations: []report.Location{{File: "/abs/file.js", Line: 2}}}},
+		UsedImports:             []report.ImportUse{{Locations: []report.Location{{File: "src/main.js", Line: 1}}}},
+		UnusedImports:           []report.ImportUse{{Locations: []report.Location{{File: "/abs/file.js", Line: 2}}}},
+		SuppressedUnusedImports: []report.ImportUse{{Locations: []report.Location{{File: "src/hidden.js", Line: 3}, {File: "/abs/hidden.js", Line: 4}}}},
 	}}
 	applyLanguageID(deps, "js-ts")
 	if deps[0].Language != "js-ts" {
@@ -206,6 +311,12 @@ func TestAdjustRelativeLocationsAndLanguage(t *testing.T) {
 	}
 	if deps[0].UnusedImports[0].Locations[0].File != "/abs/file.js" {
 		t.Fatalf("expected absolute file path unchanged")
+	}
+	if deps[0].SuppressedUnusedImports[0].Locations[0].File != "packages/a/src/hidden.js" {
+		t.Fatalf("expected hidden relative file adjustment, got %q", deps[0].SuppressedUnusedImports[0].Locations[0].File)
+	}
+	if deps[0].SuppressedUnusedImports[0].Locations[1].File != "/abs/hidden.js" {
+		t.Fatalf("expected hidden absolute file path unchanged")
 	}
 }
 
@@ -228,6 +339,19 @@ func TestAdjustImportLocationsSlashNormalizesWindowsPaths(t *testing.T) {
 	}
 	if got := imports[0].Locations[2].File; got != "C:/repo/pkg/abs.js" {
 		t.Fatalf("expected absolute windows import location to remain absolute and slash-normalized, got %q", got)
+	}
+}
+
+func TestAbsolutePathHelpersPreserveAbsoluteInputs(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "repo")
+	absoluteRoot := filepath.Join(repo, "packages", "a")
+	if got := absoluteRootPath(repo, absoluteRoot); got != absoluteRoot {
+		t.Fatalf("expected absolute root to be preserved, got %q", got)
+	}
+
+	absoluteFile := filepath.Join(repo, "packages", "a", "src", "index.ts")
+	if got := absoluteChangedPath(repo, absoluteFile); got != absoluteFile {
+		t.Fatalf("expected absolute changed path to be preserved, got %q", got)
 	}
 }
 

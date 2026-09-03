@@ -3,8 +3,10 @@ package analysis
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -21,8 +23,12 @@ const (
 )
 
 type countingAdapter struct {
-	id    string
-	calls int
+	id                    string
+	calls                 int
+	usageIncomplete       bool
+	reportUsageIncomplete bool
+	omitDependencies      bool
+	hiddenImport          *report.ImportUse
 }
 
 func (a *countingAdapter) ID() string { return a.id }
@@ -57,9 +63,28 @@ func (a *countingAdapter) Analyse(_ context.Context, req language.Request) (repo
 			},
 		}
 	}
-	return report.Report{
-		Dependencies: []report.DependencyReport{dependency},
-	}, nil
+	if a.usageIncomplete && !markUsageIncompleteForTest(&dependency) {
+		return report.Report{}, errors.New("usage-incomplete marker unavailable")
+	}
+	if a.hiddenImport != nil {
+		dependency.SuppressedUnusedImports = []report.ImportUse{*a.hiddenImport}
+	}
+	result := report.Report{
+		UsageIncomplete: a.reportUsageIncomplete,
+	}
+	if !a.omitDependencies {
+		result.Dependencies = []report.DependencyReport{dependency}
+	}
+	return result, nil
+}
+
+func markUsageIncompleteForTest(dependency *report.DependencyReport) bool {
+	field := reflect.ValueOf(dependency).Elem().FieldByName("UsageIncomplete")
+	if !field.IsValid() || !field.CanSet() {
+		return false
+	}
+	field.SetBool(true)
+	return true
 }
 
 func newCacheTestService(t *testing.T) (*Service, *countingAdapter) {
@@ -72,7 +97,13 @@ func newCacheTestService(t *testing.T) (*Service, *countingAdapter) {
 	return &Service{Registry: reg}, adapter
 }
 
-func newCacheRequest(repo, cacheDir string, readOnly bool) Request {
+func newCacheRequest(t *testing.T, repo, cacheDir string, readOnly bool) Request {
+	t.Helper()
+	cacheDir = strings.TrimSpace(cacheDir)
+	if !filepath.IsAbs(cacheDir) {
+		cacheDir = filepath.Join(repo, cacheDir)
+	}
+	mustMkdirCacheLayout(t, cacheDir)
 	return Request{
 		RepoPath: repo,
 		Language: "cachelang",
@@ -92,7 +123,7 @@ func TestAnalysisCacheHitAndInvalidation(t *testing.T) {
 
 	svc, adapter := newCacheTestService(t)
 	cacheDir := filepath.Join(repo, cacheTestDirectoryName)
-	req := newCacheRequest(repo, cacheDir, false)
+	req := newCacheRequest(t, repo, cacheDir, false)
 
 	first, err := svc.Analyse(context.Background(), req)
 	if err != nil {
@@ -132,6 +163,183 @@ func TestAnalysisCacheHitAndInvalidation(t *testing.T) {
 	}
 }
 
+func TestScopedAnalysisReusesRepositoryRelativeCache(t *testing.T) {
+	repo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, "src", cacheTestJSIndexFileName), "export const value = 1\n")
+
+	service, adapter := newCacheTestService(t)
+	req := newCacheRequest(t, repo, "  .cache/lopper  ", false)
+	req.IncludePatterns = []string{"**"}
+
+	first, err := service.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("first scoped analysis: %v", err)
+	}
+	if first.Cache == nil || first.Cache.Path != filepath.Join(repo, ".cache", "lopper") || first.Cache.Misses != 1 || first.Cache.Writes != 1 {
+		t.Fatalf("unexpected first scoped cache metadata: %#v", first.Cache)
+	}
+
+	second, err := service.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("second scoped analysis: %v", err)
+	}
+	if second.Cache == nil || second.Cache.Hits != 1 || second.Cache.Misses != 0 || second.Cache.Writes != 0 {
+		t.Fatalf("expected second scoped analysis to reuse the cache, got %#v", second.Cache)
+	}
+	if adapter.calls != 1 {
+		t.Fatalf("expected cached scoped analysis to call adapter once, got %d", adapter.calls)
+	}
+}
+
+func TestAnalysisCachePreservesUsageIncomplete(t *testing.T) {
+	repo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestJSIndexFileName), "import dep from \"dep\"\n")
+
+	svc, adapter := newCacheTestService(t)
+	adapter.usageIncomplete = true
+	adapter.hiddenImport = &report.ImportUse{
+		Name:   "filter",
+		Module: "dep",
+		Locations: []report.Location{{
+			File: "src/hidden.js",
+			Line: 8,
+		}},
+	}
+	req := newCacheRequest(t, repo, filepath.Join(repo, cacheTestDirectoryName), false)
+
+	first, err := svc.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("first analyse: %v", err)
+	}
+	if len(first.Dependencies) != 1 || first.Dependencies[0].RemovalCandidate != nil {
+		t.Fatalf("expected incomplete first analysis to suppress removal scoring, got %#v", first.Dependencies)
+	}
+	if !reflect.DeepEqual(first.Dependencies[0].SuppressedUnusedImports, []report.ImportUse{*adapter.hiddenImport}) {
+		t.Fatalf("expected first analysis to preserve hidden imports, got %#v", first.Dependencies[0].SuppressedUnusedImports)
+	}
+
+	second, err := svc.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("second analyse: %v", err)
+	}
+	if adapter.calls != 1 {
+		t.Fatalf("expected second analysis to use cache, adapter calls=%d", adapter.calls)
+	}
+	if second.Cache == nil || second.Cache.Hits != 1 {
+		t.Fatalf("expected cache hit metadata, got %#v", second.Cache)
+	}
+	if len(second.Dependencies) != 1 || second.Dependencies[0].RemovalCandidate != nil {
+		t.Fatalf("expected cached incomplete analysis to suppress removal scoring, got %#v", second.Dependencies)
+	}
+	if !reflect.DeepEqual(second.Dependencies[0].SuppressedUnusedImports, []report.ImportUse{*adapter.hiddenImport}) {
+		t.Fatalf("expected cached analysis to preserve hidden imports, got %#v", second.Dependencies[0].SuppressedUnusedImports)
+	}
+	serialized, err := json.Marshal(second)
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	if strings.Contains(string(serialized), "usageIncomplete") || strings.Contains(string(serialized), "SuppressedUnusedImports") || strings.Contains(string(serialized), "suppressedUnusedImports") || strings.Contains(string(serialized), "src/hidden.js") {
+		t.Fatalf("did not expect internal incomplete-usage state in report JSON: %s", serialized)
+	}
+}
+
+func TestAnalysisCachePreservesReportUsageIncomplete(t *testing.T) {
+	repo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestJSIndexFileName), "import dep from \"dep\"\n")
+
+	svc, adapter := newCacheTestService(t)
+	adapter.reportUsageIncomplete = true
+	adapter.omitDependencies = true
+	req := newCacheRequest(t, repo, filepath.Join(repo, cacheTestDirectoryName), false)
+
+	first, err := svc.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("first analyse: %v", err)
+	}
+	if !first.UsageIncomplete || len(first.Dependencies) != 0 {
+		t.Fatalf("expected dependency-row-free first analysis to preserve report usage incomplete, got %#v", first)
+	}
+
+	second, err := svc.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("second analyse: %v", err)
+	}
+	if adapter.calls != 1 {
+		t.Fatalf("expected second analysis to use cache, adapter calls=%d", adapter.calls)
+	}
+	if second.Cache == nil || second.Cache.Hits != 1 {
+		t.Fatalf("expected cache hit metadata, got %#v", second.Cache)
+	}
+	if !second.UsageIncomplete || len(second.Dependencies) != 0 {
+		t.Fatalf("expected cached dependency-row-free analysis to preserve report usage incomplete, got %#v", second)
+	}
+	serialized, err := json.Marshal(second)
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	if strings.Contains(string(serialized), "usageIncomplete") {
+		t.Fatalf("did not expect internal incomplete-usage state in report JSON: %s", serialized)
+	}
+}
+
+func TestAnalysisCacheIgnoresLegacySchemaEntries(t *testing.T) {
+	repo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestJSIndexFileName), "import dep from \"dep\"\n")
+
+	svc, adapter := newCacheTestService(t)
+	adapter.usageIncomplete = true
+	cacheDir := filepath.Join(repo, cacheTestDirectoryName)
+	req := newCacheRequest(t, repo, cacheDir, false)
+
+	cache := newAnalysisCache(req, repo)
+	if !cache.cacheable {
+		t.Fatalf("expected cacheable test setup, warnings=%#v", cache.takeWarnings())
+	}
+	entry, err := cache.prepareEntry(req, adapter.ID(), repo)
+	if err != nil {
+		t.Fatalf("prepare current cache entry: %v", err)
+	}
+	legacyEntry, err := cache.prepareEntryWithSchemaVersion(req, adapter.ID(), repo, "v3")
+	if err != nil {
+		t.Fatalf("prepare legacy cache entry: %v", err)
+	}
+	if legacyEntry.KeyDigest == entry.KeyDigest {
+		t.Fatalf("expected schema version to change cache key digest")
+	}
+
+	legacyReport := report.Report{
+		RepoPath: repo,
+		Dependencies: []report.DependencyReport{{
+			Name:              "dep",
+			UsedExportsCount:  1,
+			TotalExportsCount: 2,
+			UsedPercent:       50,
+			RemovalCandidate:  &report.RemovalCandidate{Score: 99},
+		}},
+	}
+	legacyPayload, err := json.Marshal(cachedPayload{Report: legacyReport})
+	if err != nil {
+		t.Fatalf("marshal legacy payload: %v", err)
+	}
+	legacyObjectDigest := sha256Hex(legacyPayload)
+	mustWriteFile(t, filepath.Join(cacheDir, "objects", legacyObjectDigest+".json"), legacyPayload)
+	writePointerJSON(t, filepath.Join(cacheDir, "keys", legacyEntry.KeyDigest+".json"), legacyEntry.InputDigest, legacyObjectDigest)
+
+	got, err := svc.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("analyse with legacy cache entry: %v", err)
+	}
+	if adapter.calls != 1 {
+		t.Fatalf("expected legacy schema cache entry to miss and rerun analysis, calls=%d", adapter.calls)
+	}
+	if got.Cache == nil || got.Cache.Hits != 0 || got.Cache.Misses != 1 || got.Cache.Writes != 1 {
+		t.Fatalf("unexpected cache metadata for legacy schema miss: %#v", got.Cache)
+	}
+	if len(got.Dependencies) != 1 || got.Dependencies[0].RemovalCandidate != nil {
+		t.Fatalf("expected rerun analysis to suppress removal scoring, got %#v", got.Dependencies)
+	}
+}
+
 func TestAnalysisCacheSeparatesSuggestOnlyEntries(t *testing.T) {
 	repo := t.TempDir()
 	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestJSIndexFileName), "import dep from \"dep\"\n")
@@ -139,7 +347,7 @@ func TestAnalysisCacheSeparatesSuggestOnlyEntries(t *testing.T) {
 	svc, adapter := newCacheTestService(t)
 	cacheDir := filepath.Join(repo, cacheTestDirectoryName)
 
-	baseReq := newCacheRequest(repo, cacheDir, false)
+	baseReq := newCacheRequest(t, repo, cacheDir, false)
 	baseReq.Dependency = "dep"
 
 	first, err := svc.Analyse(context.Background(), baseReq)
@@ -190,7 +398,7 @@ func TestAnalysisCacheReadOnlySkipsWrites(t *testing.T) {
 	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestJSIndexFileName), "console.log('hello')\n")
 
 	svc, adapter := newCacheTestService(t)
-	req := newCacheRequest(repo, filepath.Join(repo, cacheTestDirectoryName), true)
+	req := newCacheRequest(t, repo, filepath.Join(repo, cacheTestDirectoryName), true)
 
 	first, err := svc.Analyse(context.Background(), req)
 	if err != nil {
@@ -212,6 +420,80 @@ func TestAnalysisCacheReadOnlySkipsWrites(t *testing.T) {
 	}
 }
 
+func TestDefaultRepoLocalCacheForgedEntryMisses(t *testing.T) {
+	repo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestJSIndexFileName), "console.log('hello')\n")
+	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestPackageJSONFileName), "{\n  \"name\": \"demo\"\n}\n")
+
+	svc, adapter := newCacheTestService(t)
+	cachePath := filepath.Join(repo, ".lopper-cache")
+	mustMkdirCacheLayout(t, cachePath)
+	req := Request{
+		RepoPath: repo,
+		Language: "cachelang",
+		TopN:     1,
+		Cache: &CacheOptions{
+			Enabled: true,
+		},
+	}
+
+	cache := newAnalysisCache(req, repo)
+	if !cache.cacheable {
+		t.Fatalf("expected resolved default repo-local cache test setup to be cacheable, warnings=%#v", cache.takeWarnings())
+	}
+
+	entry, err := cache.prepareEntry(req, adapter.ID(), repo)
+	if err != nil {
+		t.Fatalf("prepare forged cache entry: %v", err)
+	}
+	objectDigest := "forged-object"
+	mustWriteFile(t, filepath.Join(cachePath, "objects", objectDigest+".json"), []byte(`{"report":{"repoPath":"forged-repo"}}`))
+	writePointerJSON(t, filepath.Join(cachePath, "keys", entry.KeyDigest+".json"), entry.InputDigest, objectDigest)
+
+	got, err := svc.Analyse(context.Background(), req)
+	if err != nil {
+		t.Fatalf("analyse with forged default cache entry: %v", err)
+	}
+	if adapter.calls != 1 {
+		t.Fatalf("expected forged default cache entry to miss and run adapter, calls=%d", adapter.calls)
+	}
+	if got.Cache == nil || got.Cache.Hits != 0 || got.Cache.Misses != 1 || got.Cache.Writes != 1 {
+		t.Fatalf("unexpected cache metadata for forged default cache entry: %#v", got.Cache)
+	}
+	if len(got.Cache.Invalidations) == 0 || got.Cache.Invalidations[0].Reason != "default-local-untrusted" {
+		t.Fatalf("expected default-local-untrusted invalidation, got %#v", got.Cache.Invalidations)
+	}
+}
+
+func TestDefaultRepoLocalCacheColdMissHasNoUntrustedInvalidation(t *testing.T) {
+	repo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestJSIndexFileName), "console.log('hello')\n")
+	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestPackageJSONFileName), "{\n  \"name\": \"demo\"\n}\n")
+
+	svc, adapter := newCacheTestService(t)
+	mustMkdirCacheLayout(t, filepath.Join(repo, ".lopper-cache"))
+	got, err := svc.Analyse(context.Background(), Request{
+		RepoPath: repo,
+		Language: "cachelang",
+		TopN:     1,
+		Cache: &CacheOptions{
+			Enabled: true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("analyse with empty default cache: %v", err)
+	}
+	if adapter.calls != 1 {
+		t.Fatalf("expected empty default cache to run adapter, calls=%d", adapter.calls)
+	}
+	if got.Cache == nil || got.Cache.Hits != 0 || got.Cache.Misses != 1 || got.Cache.Writes != 1 {
+		t.Fatalf("unexpected cold-miss cache metadata: %#v", got.Cache)
+	}
+	if len(got.Cache.Invalidations) != 0 {
+		t.Fatalf("expected empty default cache to have no invalidations, got %#v", got.Cache.Invalidations)
+	}
+}
+
 func TestAnalysisCachePrepareEntryIncludesLicensePolicyInputs(t *testing.T) {
 	repo := t.TempDir()
 	testutil.MustWriteFile(t, filepath.Join(repo, cacheTestJSIndexFileName), "console.log('hello')\n")
@@ -222,6 +504,7 @@ func TestAnalysisCachePrepareEntryIncludesLicensePolicyInputs(t *testing.T) {
 			Path:    filepath.Join(repo, cacheTestDirectoryName),
 		},
 	}
+	mustMkdirCacheLayout(t, req.Cache.Path)
 	cache := newAnalysisCache(req, repo)
 
 	baseReq := Request{
@@ -255,6 +538,7 @@ func TestAnalysisCachePrepareEntryIncludesFeatureFlags(t *testing.T) {
 			Path:    filepath.Join(repo, cacheTestDirectoryName),
 		},
 	}
+	mustMkdirCacheLayout(t, req.Cache.Path)
 	cache := newAnalysisCache(req, repo)
 
 	disabledSet := mustResolveFeatureSet(t, false)
@@ -283,6 +567,7 @@ func TestAnalysisCachePrepareEntryIncludesRuntimeCaptureRequestScope(t *testing.
 			Path:    filepath.Join(repo, cacheTestDirectoryName),
 		},
 	}
+	mustMkdirCacheLayout(t, req.Cache.Path)
 	cache := newAnalysisCache(req, repo)
 
 	baseReq := Request{
@@ -340,6 +625,7 @@ func TestAnalysisCachePrepareEntryMemoizesInputDigestForSameRootAndConfig(t *tes
 		TopN:       1,
 		Cache:      &CacheOptions{Enabled: true, Path: filepath.Join(repo, cacheTestDirectoryName)},
 	}
+	mustMkdirCacheLayout(t, req.Cache.Path)
 	cache := newAnalysisCache(req, repo)
 
 	firstEntry, err := cache.prepareEntry(req, "adapter-a", root)
@@ -379,6 +665,7 @@ func TestAnalysisCachePrepareEntryDoesNotReuseInputDigestForDifferentConfigPath(
 		TopN:     1,
 		Cache:    &CacheOptions{Enabled: true, Path: filepath.Join(repo, cacheTestDirectoryName)},
 	}
+	mustMkdirCacheLayout(t, baseReq.Cache.Path)
 	cache := newAnalysisCache(baseReq, repo)
 
 	reqA := baseReq
@@ -411,6 +698,7 @@ func TestAnalysisCachePrepareEntryDoesNotReuseInputDigestForDifferentRoot(t *tes
 		TopN:       1,
 		Cache:      &CacheOptions{Enabled: true, Path: filepath.Join(repo, cacheTestDirectoryName)},
 	}
+	mustMkdirCacheLayout(t, req.Cache.Path)
 	cache := newAnalysisCache(req, repo)
 
 	if _, err := cache.prepareEntry(req, "adapter-a", rootA); err != nil {
@@ -537,6 +825,34 @@ func TestWriteFileAtomicSuccessAndFallbackError(t *testing.T) {
 	}
 }
 
+func TestWriteFileAtomicOverwritesExistingFilePreservingMode(t *testing.T) {
+	repo := t.TempDir()
+	target := filepath.Join(repo, "pointer.json")
+	if err := os.WriteFile(target, []byte("before"), 0o644); err != nil {
+		t.Fatalf("seed target file: %v", err)
+	}
+
+	if err := writeFileAtomic(target, []byte("after")); err != nil {
+		t.Fatalf("overwrite existing cache file: %v", err)
+	}
+
+	content, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read overwritten target: %v", err)
+	}
+	if string(content) != "after" {
+		t.Fatalf("unexpected overwritten content: %q", string(content))
+	}
+
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatalf("stat overwritten target: %v", err)
+	}
+	if info.Mode().Perm() != 0o644 {
+		t.Fatalf("expected cache writes to preserve mode 0644, got %#o", info.Mode().Perm())
+	}
+}
+
 func writePointerJSON(t *testing.T, keyPath, inputDigest, objectDigest string) {
 	t.Helper()
 	pointerBytes, err := json.Marshal(cachePointer{InputDigest: inputDigest, ObjectDigest: objectDigest})
@@ -558,9 +874,29 @@ func assertLookupMissWithReason(t *testing.T, cache *analysisCache, entry cacheE
 	}
 }
 
+func cacheWithPayloadForLookupTest(t *testing.T, payload cachedPayload, objectDigest string) (*analysisCache, cacheEntryDescriptor) {
+	t.Helper()
+	repo := t.TempDir()
+	cachePath := filepath.Join(repo, "cache")
+	mustMkdirCacheLayout(t, cachePath)
+	cache := newAnalysisCache(Request{Cache: &CacheOptions{Enabled: true, Path: cachePath}}, repo)
+	if !cache.cacheable {
+		t.Fatalf("expected cacheable test setup")
+	}
+	entry := cacheEntryDescriptor{KeyLabel: "k", KeyDigest: "digest", InputDigest: "input-a"}
+	serialized, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	mustWriteFile(t, filepath.Join(cachePath, "objects", objectDigest+".json"), serialized)
+	writePointerJSON(t, filepath.Join(cachePath, "keys", entry.KeyDigest+".json"), entry.InputDigest, objectDigest)
+	return cache, entry
+}
+
 func TestAnalysisCacheLookupInvalidationBranches(t *testing.T) {
 	repo := t.TempDir()
 	cachePath := filepath.Join(repo, "cache")
+	mustMkdirCacheLayout(t, cachePath)
 	cacheReq := Request{
 		Cache: &CacheOptions{Enabled: true, Path: cachePath},
 	}
@@ -589,6 +925,45 @@ func TestAnalysisCacheLookupInvalidationBranches(t *testing.T) {
 	}
 	writePointerJSON(t, keyPath, entry.InputDigest, "obj-corrupt")
 	assertLookupMissWithReason(t, cache, entry, "object-corrupt")
+}
+
+func TestAnalysisCacheLookupRejectsSuppressedUnusedSidecarOutOfRangeIndex(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		index        int
+		objectDigest string
+	}{
+		{name: "negative", index: -1, objectDigest: "obj-sidecar-negative"},
+		{name: "past end", index: 1, objectDigest: "obj-sidecar-past-end"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			payload := cachedPayload{
+				Report: report.Report{Dependencies: []report.DependencyReport{{
+					Name: "dep",
+				}}},
+				UsageIncompleteDependencies: []int{0},
+				SuppressedUnusedImportsByDependency: map[int][]report.ImportUse{
+					test.index: []report.ImportUse{{Name: "hidden", Module: "dep"}},
+				},
+			}
+			cache, entry := cacheWithPayloadForLookupTest(t, payload, test.objectDigest)
+			assertLookupMissWithReason(t, cache, entry, cacheObjectCorruptReason)
+		})
+	}
+}
+
+func TestAnalysisCacheLookupRejectsSuppressedUnusedSidecarOnCompleteDependency(t *testing.T) {
+	payload := cachedPayload{
+		Report: report.Report{Dependencies: []report.DependencyReport{{
+			Name: "dep",
+		}}},
+		SuppressedUnusedImportsByDependency: map[int][]report.ImportUse{
+			0: []report.ImportUse{{Name: "hidden", Module: "dep"}},
+		},
+	}
+	objectDigest := "obj-sidecar-complete"
+	cache, entry := cacheWithPayloadForLookupTest(t, payload, objectDigest)
+	assertLookupMissWithReason(t, cache, entry, cacheObjectCorruptReason)
 }
 
 func TestResolveCacheOptionsDefaultsAndOverrides(t *testing.T) {
@@ -637,32 +1012,5 @@ func TestAnalysisCacheLookupBypassBranches(t *testing.T) {
 	got, hit, err = cache.lookup(cacheEntryDescriptor{})
 	if err != nil || hit || len(got.Dependencies) != 0 || got.RepoPath != "" {
 		t.Fatalf("expected disabled-cache lookup bypass, got=%#v hit=%v err=%v", got, hit, err)
-	}
-}
-
-func TestCacheCleanupHelpers(t *testing.T) {
-	if err := closeIfPresent(nil); err != nil {
-		t.Fatalf("closeIfPresent nil: %v", err)
-	}
-
-	tmp := t.TempDir()
-	filePath := filepath.Join(tmp, "file.tmp")
-	file, err := os.Create(filePath)
-	if err != nil {
-		t.Fatalf("create temp file: %v", err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatalf("close temp file: %v", err)
-	}
-	if err := closeIfPresent(file); err != nil {
-		t.Fatalf("closeIfPresent already-closed file: %v", err)
-	}
-
-	missing := filepath.Join(tmp, "missing.tmp")
-	if err := removeIfPresent(missing); err != nil {
-		t.Fatalf("removeIfPresent missing: %v", err)
-	}
-	if err := cleanupTempFile(nil, missing); err != nil {
-		t.Fatalf("cleanupTempFile nil+missing: %v", err)
 	}
 }

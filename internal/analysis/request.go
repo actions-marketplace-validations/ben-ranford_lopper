@@ -12,13 +12,16 @@ const (
 )
 
 type CacheOptions struct {
-	Enabled  bool
-	Path     string
-	ReadOnly bool
+	Enabled      bool
+	Path         string
+	ResolvedPath string
+	ReadOnly     bool
 }
 
 type Request struct {
 	RepoPath                          string
+	ChangedFiles                      []string
+	ChangedFilesExplicit              bool
 	Dependency                        string
 	TopN                              int
 	ScopeMode                         string
@@ -38,5 +41,12 @@ type Request struct {
 	RemovalCandidateWeights           *report.RemovalCandidateWeights
 	LicenseDenyList                   []string
 	IncludeRegistryProvenance         bool
-	Cache                             *CacheOptions
+	VulnerabilityExceptions           []report.VulnerabilityException
+	RequireCompleteCoverage           bool
+	// DeferCoverageGapEnforcement skips the RequireCompleteCoverage check
+	// against CoverageGaps specifically (other completeness signals are
+	// unaffected), for a caller -- PR review -- that collects gaps into its
+	// own base/head comparison instead of failing on first sight of one.
+	DeferCoverageGapEnforcement bool
+	Cache                       *CacheOptions
 }

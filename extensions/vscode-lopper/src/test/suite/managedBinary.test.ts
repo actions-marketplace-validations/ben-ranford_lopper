@@ -144,6 +144,99 @@ suite("managed binary installer", () => {
     }
   });
 
+  test("reuses v-prefixed managed cache for unprefixed configured release tags", async () => {
+    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "lopper-managed-binary-test-"));
+    try {
+      const releaseTag = "v1.8.2";
+      const host = { platform: "linux" as const, arch: "x64" };
+      const archivePath = await createTarballFixture(tempRoot, releaseTag, host, "linux binary");
+      const storageRoot = path.join(tempRoot, "storage");
+      const installer = await createInstaller(tempRoot, releaseTag, host, archivePath);
+
+      const installed = await installer.ensureInstalled(releaseTag);
+      assert.equal(installed.downloaded, true);
+      assert.equal(installed.tag, releaseTag);
+      assert.match(installed.binaryPath, /managed-lopper[/\\]v1\.8\.2[/\\]/);
+
+      const metadata = JSON.parse(await readFile(path.join(storageRoot, "managed-binary.json"), "utf8")) as {
+        binaryPath: string;
+        tag: string;
+        binaryDigest: string;
+      };
+      assert.equal(metadata.binaryPath, installed.binaryPath);
+      assert.equal(metadata.tag, releaseTag);
+      assert.equal(metadata.binaryDigest, await sha256File(installed.binaryPath));
+
+      const cached = await installer.findInstalledBinary("1.8.2");
+      assert.equal(cached, installed.binaryPath);
+
+      const reused = await installer.ensureInstalled("1.8.2");
+      assert.deepEqual(reused, {
+        binaryPath: installed.binaryPath,
+        tag: releaseTag,
+        downloaded: false,
+      });
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("normalizes unprefixed prerelease and build managed binary tags", async () => {
+    for (const [managedBinaryTag, normalizedTag] of [
+      ["1.8.2-rc.1", "v1.8.2-rc.1"],
+      ["1.8.2+meta", "v1.8.2+meta"],
+    ]) {
+      const tempRoot = await mkdtemp(path.join(os.tmpdir(), "lopper-managed-lifecycle-tag-"));
+      const previousPath = process.env.PATH;
+      const cacheLookupTags: Array<string | undefined> = [];
+      const progressTags: Array<string | undefined> = [];
+      const installTags: Array<string | undefined> = [];
+
+      try {
+        process.env.PATH = "";
+        const lifecycle = new LopperBinaryLifecycleManager(
+          {
+            findInstalledBinary: async (releaseTag) => {
+              cacheLookupTags.push(releaseTag);
+              return undefined;
+            },
+            ensureInstalled: async (releaseTag) => {
+              installTags.push(releaseTag);
+              return {
+                binaryPath: path.join(tempRoot, "managed", "lopper"),
+                tag: releaseTag ?? "latest",
+                downloaded: true,
+              };
+            },
+          },
+          { appendLine: () => undefined },
+          {
+            install: async (releaseTag, install) => {
+              progressTags.push(releaseTag);
+              return install();
+            },
+          },
+          "linux",
+        );
+
+        const binaryPath = await lifecycle.resolveBinaryPath({
+          workspaceRoot: tempRoot,
+          workspaceTrusted: true,
+          autoDownloadBinary: true,
+          managedBinaryTag,
+        });
+
+        assert.equal(binaryPath, path.join(tempRoot, "managed", "lopper"));
+        assert.deepEqual(cacheLookupTags, [normalizedTag]);
+        assert.deepEqual(progressTags, [normalizedTag]);
+        assert.deepEqual(installTags, [normalizedTag]);
+      } finally {
+        restoreEnv("PATH", previousPath);
+        await rm(tempRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
   test("rejects managed binary archive downloads with checksum mismatch", async () => {
     const tempRoot = await mkdtemp(path.join(os.tmpdir(), "lopper-managed-binary-test-"));
     try {
@@ -236,6 +329,59 @@ suite("managed binary installer", () => {
     }
   });
 
+  test("preserves non-bare configured release tags during managed install", async () => {
+    for (const managedBinaryTag of ["1.2.3-alpha/beta", "1.2.3+meta/build"]) {
+      const tempRoot = await mkdtemp(path.join(os.tmpdir(), "lopper-managed-lifecycle-tag-"));
+      const previousPath = process.env.PATH;
+      const cacheLookupTags: Array<string | undefined> = [];
+      const progressTags: Array<string | undefined> = [];
+      const installTags: Array<string | undefined> = [];
+
+      try {
+        process.env.PATH = "";
+        const lifecycle = new LopperBinaryLifecycleManager(
+          {
+            findInstalledBinary: async (releaseTag) => {
+              cacheLookupTags.push(releaseTag);
+              return undefined;
+            },
+            ensureInstalled: async (releaseTag) => {
+              installTags.push(releaseTag);
+              return {
+                binaryPath: path.join(tempRoot, "managed", "lopper"),
+                tag: releaseTag ?? "latest",
+                downloaded: true,
+              };
+            },
+          },
+          { appendLine: () => undefined },
+          {
+            install: async (releaseTag, install) => {
+              progressTags.push(releaseTag);
+              return install();
+            },
+          },
+          "linux",
+        );
+
+        const binaryPath = await lifecycle.resolveBinaryPath({
+          workspaceRoot: tempRoot,
+          workspaceTrusted: true,
+          autoDownloadBinary: true,
+          managedBinaryTag,
+        });
+
+        assert.equal(binaryPath, path.join(tempRoot, "managed", "lopper"));
+        assert.deepEqual(cacheLookupTags, [managedBinaryTag]);
+        assert.deepEqual(progressTags, [managedBinaryTag]);
+        assert.deepEqual(installTags, [managedBinaryTag]);
+      } finally {
+        restoreEnv("PATH", previousPath);
+        await rm(tempRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
   test("falls back to PATH when workspace-local bin binary is missing", async () => {
     await withPathFallbackFixture("missing", async ({ workspaceRoot, fallbackBinary, lifecycle }) => {
       const resolvedPath = await lifecycle.resolveBinaryPath({
@@ -321,6 +467,30 @@ suite("managed binary installer", () => {
       });
 
       assert.equal(resolvedPath, fallbackBinary);
+    });
+  });
+
+  test("skips inaccessible workspace-local bin paths in untrusted workspaces", async function () {
+    if (process.platform === "win32") {
+      this.skip();
+    }
+
+    await withPathFallbackFixture("inaccessible-untrusted", async ({ workspaceRoot, fallbackBinary, lifecycle }) => {
+      const localBinaryDir = path.join(workspaceRoot, "bin");
+      await mkdir(localBinaryDir, { recursive: true });
+      await chmod(localBinaryDir, 0o000);
+
+      try {
+        const resolvedPath = await lifecycle.resolveBinaryPath({
+          workspaceRoot,
+          workspaceTrusted: false,
+          autoDownloadBinary: false,
+        });
+
+        assert.equal(resolvedPath, fallbackBinary);
+      } finally {
+        await chmod(localBinaryDir, 0o755);
+      }
     });
   });
 
@@ -590,6 +760,75 @@ suite("managed binary installer", () => {
       );
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects configured symlinks located under the workspace in untrusted workspaces", async function () {
+    if (process.platform === "win32") {
+      this.skip();
+    }
+
+    const workspaceRoot = await mkdtemp(path.join(os.tmpdir(), "lopper-managed-workspace-link-"));
+    const outsideRoot = await mkdtemp(path.join(os.tmpdir(), "lopper-managed-outside-target-"));
+    const outsideBinary = path.join(outsideRoot, platformBinaryName());
+    const workspaceLink = path.join(workspaceRoot, platformBinaryName());
+
+    try {
+      await writeExecutable(outsideBinary);
+      await symlink(outsideBinary, workspaceLink);
+      const lifecycle = createPathFallbackLifecycle();
+
+      await assert.rejects(
+        lifecycle.resolveBinaryPath({
+          workspaceRoot,
+          workspaceTrusted: false,
+          autoDownloadBinary: false,
+          configuredBinaryPath: workspaceLink,
+        }),
+        (error: unknown) =>
+          error instanceof BinaryResolutionError
+          && error.message.includes("workspace-local binary in an untrusted workspace"),
+      );
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+      await rm(outsideRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("skips PATH symlinks located under the workspace in untrusted workspaces", async function () {
+    if (process.platform === "win32") {
+      this.skip();
+    }
+
+    const workspaceRoot = await mkdtemp(path.join(os.tmpdir(), "lopper-managed-path-link-workspace-"));
+    const outsideRoot = await mkdtemp(path.join(os.tmpdir(), "lopper-managed-path-link-target-"));
+    const fallbackRoot = await mkdtemp(path.join(os.tmpdir(), "lopper-managed-path-link-fallback-"));
+    const workspacePathRoot = path.join(workspaceRoot, "path-bin");
+    const workspaceLink = path.join(workspacePathRoot, platformBinaryName());
+    const outsideBinary = path.join(outsideRoot, platformBinaryName());
+    const fallbackBinary = path.join(fallbackRoot, platformBinaryName());
+    const previousPath = process.env.PATH;
+
+    try {
+      await mkdir(workspacePathRoot, { recursive: true });
+      await writeExecutable(outsideBinary);
+      await writeExecutable(fallbackBinary);
+      await symlink(outsideBinary, workspaceLink);
+      process.env.PATH = joinPathEntries([workspacePathRoot, fallbackRoot, previousPath]);
+      const lifecycle = createPathFallbackLifecycle();
+
+      const resolvedPath = await lifecycle.resolveBinaryPath({
+        workspaceRoot,
+        workspaceTrusted: false,
+        autoDownloadBinary: false,
+      });
+
+      assert.equal(resolvedPath, fallbackBinary);
+    } finally {
+      restoreEnv("PATH", previousPath);
+      await rm(workspaceRoot, { recursive: true, force: true });
+      await rm(outsideRoot, { recursive: true, force: true });
+      await rm(fallbackRoot, { recursive: true, force: true });
     }
   });
 

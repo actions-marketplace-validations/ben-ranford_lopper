@@ -63,6 +63,7 @@ var dependencyFamilyMergeOrder = []dependencyFamilyMergeFn{
 	mergeDependencyCodemodFamily,
 	mergeDependencyRuntimeFamily,
 	mergeDependencyMetadataFamily,
+	mergeDependencyUsageCompletenessFamily,
 }
 
 func mergeDependencyExportFamily(merged *report.DependencyReport, left, right report.DependencyReport) {
@@ -111,6 +112,35 @@ func mergeDependencyMetadataFamily(merged *report.DependencyReport, _ report.Dep
 	if merged.Provenance == nil {
 		merged.Provenance = right.Provenance
 	}
+}
+
+func mergeDependencyUsageCompletenessFamily(merged *report.DependencyReport, left, right report.DependencyReport) {
+	merged.UsageIncomplete = left.UsageIncomplete || right.UsageIncomplete
+	if !merged.UsageIncomplete {
+		merged.SuppressedUnusedImports = nil
+		return
+	}
+
+	merged.UsedExportsCount = 0
+	merged.TotalExportsCount = 0
+	merged.UsedPercent = 0
+	merged.EstimatedUnusedBytes = 0
+	merged.SuppressedUnusedImports = mergeIncompletePathEvidence(left, right)
+	merged.UnusedImports = nil
+	merged.UnusedExports = nil
+	merged.Recommendations = nil
+	merged.Codemod = nil
+	merged.RemovalCandidate = nil
+}
+
+func mergeIncompletePathEvidence(left, right report.DependencyReport) []report.ImportUse {
+	hidden := mergeImportUses(left.SuppressedUnusedImports, right.SuppressedUnusedImports)
+	hidden = mergeImportUses(hidden, left.UnusedImports)
+	hidden = mergeImportUses(hidden, right.UnusedImports)
+	if len(hidden) == 0 {
+		return nil
+	}
+	return hidden
 }
 
 func filterUsedOverlaps(unused, used []report.ImportUse) []report.ImportUse {
@@ -425,6 +455,12 @@ func mergeImportUses(left, right []report.ImportUse) []report.ImportUse {
 		key := item.Module + "\x00" + item.Name
 		if current, ok := merged[key]; ok {
 			current.Locations = append(current.Locations, item.Locations...)
+			current.Provenance = append(current.Provenance, item.Provenance...)
+			current.ConfidenceReasonCodes = append(current.ConfidenceReasonCodes, item.ConfidenceReasonCodes...)
+			// Zero is unset; otherwise preserve the lowest non-zero contributing score.
+			if current.ConfidenceScore == 0 || (item.ConfidenceScore > 0 && item.ConfidenceScore < current.ConfidenceScore) {
+				current.ConfidenceScore = item.ConfidenceScore
+			}
 			merged[key] = current
 			continue
 		}
@@ -432,6 +468,9 @@ func mergeImportUses(left, right []report.ImportUse) []report.ImportUse {
 	}
 	items := make([]report.ImportUse, 0, len(merged))
 	for _, item := range merged {
+		item.Locations = sortedImportUseLocations(item.Locations)
+		item.Provenance = uniqueSorted(item.Provenance)
+		item.ConfidenceReasonCodes = uniqueSorted(item.ConfidenceReasonCodes)
 		items = append(items, item)
 	}
 	sort.Slice(items, func(i, j int) bool {
@@ -439,6 +478,20 @@ func mergeImportUses(left, right []report.ImportUse) []report.ImportUse {
 			return items[i].Name < items[j].Name
 		}
 		return items[i].Module < items[j].Module
+	})
+	return items
+}
+
+func sortedImportUseLocations(locations []report.Location) []report.Location {
+	items := append([]report.Location(nil), locations...)
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].File != items[j].File {
+			return items[i].File < items[j].File
+		}
+		if items[i].Line != items[j].Line {
+			return items[i].Line < items[j].Line
+		}
+		return items[i].Column < items[j].Column
 	})
 	return items
 }

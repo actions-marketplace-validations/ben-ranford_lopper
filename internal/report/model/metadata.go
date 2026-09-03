@@ -16,6 +16,7 @@ type BaselineComparison struct {
 	RuntimeImprovements         []DependencyDelta    `json:"runtimeImprovements,omitempty"`
 	Added                       []DependencyDelta    `json:"added,omitempty"`
 	Removed                     []DependencyDelta    `json:"removed,omitempty"`
+	NewCoverageGaps             []CoverageGap        `json:"newCoverageGaps,omitempty"`
 	NewDeniedLicenses           []DeniedLicenseDelta `json:"newDeniedLicenses,omitempty"`
 	NewReachableVulnerabilities []VulnerabilityDelta `json:"newReachableVulnerabilities,omitempty"`
 	UnchangedRows               int                  `json:"unchangedRows,omitempty"`
@@ -55,6 +56,9 @@ type DependencyDelta struct {
 	DeniedIntroduced                   bool                `json:"deniedIntroduced,omitempty"`
 	ReachableVulnerabilityCountDelta   int                 `json:"reachableVulnerabilityCountDelta,omitempty"`
 	ReachableVulnerabilitiesIntroduced bool                `json:"reachableVulnerabilitiesIntroduced,omitempty"`
+	DependencyKey                      string              `json:"-"`
+	CurrentOrdinal                     int                 `json:"-"`
+	BaselineOrdinal                    int                 `json:"-"`
 }
 
 type DeniedLicenseDelta struct {
@@ -64,16 +68,19 @@ type DeniedLicenseDelta struct {
 }
 
 type VulnerabilityDelta struct {
-	Language      string   `json:"language,omitempty"`
-	Name          string   `json:"name"`
-	AdvisoryID    string   `json:"advisoryId"`
-	Package       string   `json:"package"`
-	Severity      string   `json:"severity"`
-	FixedVersion  string   `json:"fixedVersion,omitempty"`
-	Source        string   `json:"source"`
-	Priority      string   `json:"priority"`
-	PriorityScore float64  `json:"priorityScore"`
-	Evidence      []string `json:"evidence,omitempty"`
+	Language       string   `json:"language,omitempty"`
+	Name           string   `json:"name"`
+	AdvisoryID     string   `json:"advisoryId"`
+	Package        string   `json:"package"`
+	Severity       string   `json:"severity"`
+	VersionStatus  string   `json:"versionStatus,omitempty"`
+	FixedVersion   string   `json:"fixedVersion,omitempty"`
+	Source         string   `json:"source"`
+	Priority       string   `json:"priority"`
+	PriorityScore  float64  `json:"priorityScore"`
+	Evidence       []string `json:"evidence,omitempty"`
+	DependencyKey  string   `json:"-"`
+	CurrentOrdinal int      `json:"-"`
 }
 
 type RuntimeChangeType string

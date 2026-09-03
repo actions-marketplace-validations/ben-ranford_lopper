@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	kotlinlang "github.com/ben-ranford/lopper/internal/lang/kotlin"
 	"github.com/ben-ranford/lopper/internal/lang/shared"
 	"github.com/ben-ranford/lopper/internal/safeio"
 )
@@ -169,55 +170,80 @@ func isSourceFile(path string) bool {
 	}
 }
 
-var (
-	packagePattern = regexp.MustCompile(`(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_\.]*)\s*;?\s*$`)
-	importPattern  = regexp.MustCompile(`(?m)^\s*import\s+(?:static\s+)?([A-Za-z_][A-Za-z0-9_\.]*)(\.\*)?(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?\s*;?\s*$`)
-)
-
-const importPatternMatchGroups = 4
+var escapedPackagePattern = regexp.MustCompile(`(?m)^\s*package\s+((?:[A-Za-z_][A-Za-z0-9_]*|` + "`[^`\\r\\n]+`" + `)(?:\.(?:[A-Za-z_][A-Za-z0-9_]*|` + "`[^`\\r\\n]+`" + `))*)\s*;?\s*$`)
 
 func parsePackage(content []byte) string {
-	matches := packagePattern.FindSubmatch(content)
-	if len(matches) != 2 {
-		return ""
+	if match := escapedPackagePattern.FindSubmatch(content); len(match) > 1 {
+		return string(match[1])
 	}
-	return strings.TrimSpace(string(matches[1]))
+	return ""
 }
 
 func parseImports(content []byte, filePath string, filePackage string, lookups dependencyLookups, result *scanResult) []importBinding {
 	sanitized := shared.StripBlockComments(content)
-	return shared.ParseImportLines(sanitized, filePath, func(line string, _ int) []shared.ImportRecord {
-		line = stripLineComment(line)
-		matches := importPattern.FindStringSubmatch(line)
-		if len(matches) != importPatternMatchGroups {
-			return nil
-		}
-		module := strings.TrimSpace(matches[1])
-		if module == "" {
-			return nil
-		}
+	parser := kotlinAndroidImportParser{
+		filePackage: filePackage,
+		lookups:     lookups,
+		result:      result,
+	}
+	return shared.ParseImportLines(sanitized, filePath, parser.parseLine)
+}
 
-		dependency, ambiguous := resolveDependency(module, lookups)
-		if shouldIgnoreImport(module, filePackage) && dependency == "" {
-			return nil
-		}
-		if dependency == "" {
-			dependency = fallbackDependency(module)
-			if dependency == "" {
-				return nil
-			}
-			_, declared := lookups.DeclaredDependencies[normalizeDependencyID(dependency)]
-			result.addFallbackModule(module, dependency, declared)
-		} else if len(ambiguous) > 1 {
-			result.addAmbiguousModule(module, ambiguous, dependency)
-		}
+type kotlinAndroidImportParser struct {
+	filePackage string
+	lookups     dependencyLookups
+	result      *scanResult
+}
 
-		record, ok := buildImportRecord(matches, module, dependency)
-		if !ok {
-			return nil
-		}
-		return []shared.ImportRecord{record}
-	})
+func (p *kotlinAndroidImportParser) parseLine(line string, _ int) []shared.ImportRecord {
+	record, ok := p.importRecord(line)
+	if !ok {
+		return nil
+	}
+	return []shared.ImportRecord{record}
+}
+
+func (p *kotlinAndroidImportParser) importRecord(line string) (shared.ImportRecord, bool) {
+	matches, module, ok := kotlinlang.MatchImportModule(stripLineComment(line))
+	if !ok {
+		return shared.ImportRecord{}, false
+	}
+	dependency, ok := p.dependencyFor(module)
+	if !ok {
+		return shared.ImportRecord{}, false
+	}
+	return buildImportRecord(matches, module, dependency)
+}
+
+func (p *kotlinAndroidImportParser) dependencyFor(module string) (string, bool) {
+	dependency, ambiguous := resolveDependency(module, p.lookups)
+	if dependency != "" {
+		p.recordAmbiguousModule(module, ambiguous, dependency)
+		return dependency, true
+	}
+	if shouldIgnoreImport(module, p.filePackage) {
+		return "", false
+	}
+	return p.fallbackDependency(module)
+}
+
+func (p *kotlinAndroidImportParser) recordAmbiguousModule(module string, ambiguous []string, dependency string) {
+	if len(ambiguous) <= 1 || p.result == nil {
+		return
+	}
+	p.result.addAmbiguousModule(module, ambiguous, dependency)
+}
+
+func (p *kotlinAndroidImportParser) fallbackDependency(module string) (string, bool) {
+	dependency := fallbackDependency(module)
+	if dependency == "" {
+		return "", false
+	}
+	if p.result != nil {
+		_, declared := p.lookups.DeclaredDependencies[normalizeDependencyID(dependency)]
+		p.result.addFallbackModule(module, dependency, declared)
+	}
+	return dependency, true
 }
 
 func buildImportRecord(matches []string, module string, dependency string) (shared.ImportRecord, bool) {
@@ -225,19 +251,11 @@ func buildImportRecord(matches []string, module string, dependency string) (shar
 	if symbol == "" {
 		return shared.ImportRecord{}, false
 	}
-	localName := symbol
-	alias := ""
-	if len(matches) > 3 {
-		alias = strings.TrimSpace(matches[3])
-	}
-	if alias != "" && !wildcard {
-		localName = alias
-	}
 	return shared.ImportRecord{
 		Dependency: dependency,
 		Module:     module,
 		Name:       symbol,
-		Local:      localName,
+		Local:      kotlinlang.LocalName(matches, module),
 		Wildcard:   wildcard,
 	}, true
 }
@@ -258,18 +276,20 @@ func shouldIgnoreImport(module, filePackage string) bool {
 	if module == "" {
 		return true
 	}
+	lookupModule := normalizeKotlinAndroidModuleForLookup(module)
 
 	frameworkPrefixes := []string{
 		"java.", "javax.", "kotlin.", "jdk.", "sun.", "android.",
 	}
 	for _, prefix := range frameworkPrefixes {
-		if strings.HasPrefix(module, prefix) {
+		if strings.HasPrefix(lookupModule, prefix) {
 			return true
 		}
 	}
 
 	if filePackage != "" {
-		if module == filePackage || strings.HasPrefix(module, filePackage+".") {
+		lookupPackage := normalizeKotlinAndroidModuleForLookup(filePackage)
+		if lookupModule == lookupPackage || strings.HasPrefix(lookupModule, lookupPackage+".") {
 			return true
 		}
 	}
@@ -277,6 +297,7 @@ func shouldIgnoreImport(module, filePackage string) bool {
 }
 
 func resolveDependency(module string, lookups dependencyLookups) (string, []string) {
+	module = normalizeKotlinAndroidModuleForLookup(module)
 	best := ""
 	bestLen := 0
 	bestAmbiguous := []string(nil)
@@ -317,7 +338,12 @@ func resolveDependency(module string, lookups dependencyLookups) (string, []stri
 }
 
 func fallbackDependency(module string) string {
+	module = normalizeKotlinAndroidModuleForLookup(module)
 	return shared.FallbackDependency(module, normalizeDependencyID)
+}
+
+func normalizeKotlinAndroidModuleForLookup(module string) string {
+	return shared.NormalizeEscapedModuleSegments(module)
 }
 
 func lastModuleSegment(module string) string {
@@ -325,5 +351,5 @@ func lastModuleSegment(module string) string {
 }
 
 func countUsage(content []byte, imports []importBinding) map[string]int {
-	return shared.CountUsage(content, imports)
+	return kotlinlang.CountUsage(content, imports)
 }

@@ -8,8 +8,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ben-ranford/lopper/internal/analysis"
 	"github.com/ben-ranford/lopper/internal/featureflags"
 	"github.com/ben-ranford/lopper/internal/report"
+	"github.com/ben-ranford/lopper/internal/safeio"
 	"github.com/ben-ranford/lopper/internal/thresholds"
 )
 
@@ -88,6 +90,38 @@ func TestExecuteAnalyseAnalyzerError(t *testing.T) {
 	}
 }
 
+func TestExecuteAnalyseFailOnIncreaseRequiresCompletePHPCoverageInAutoMode(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repo, "composer.json"), []byte(`{"require":{"vendor/lib":"^1.0"}}`), 0o600); err != nil {
+		t.Fatalf("write composer.json: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, "src"), 0o755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	oversizedPHP := "<?php\n" + strings.Repeat(" ", 2*1024*1024)
+	if err := os.WriteFile(filepath.Join(repo, "src", "oversized.php"), []byte(oversizedPHP), 0o600); err != nil {
+		t.Fatalf("write oversized PHP source: %v", err)
+	}
+
+	application := New(nil, nil)
+	req := DefaultRequest()
+	req.Mode = ModeAnalyse
+	req.RepoPath = repo
+	req.Analyse.Language = "auto"
+	req.Analyse.TopN = 1
+	req.Analyse.CacheEnabled = false
+	req.Analyse.Thresholds = thresholds.Defaults()
+	req.Analyse.Thresholds.FailOnIncreasePercent = 0
+
+	_, err := application.Execute(context.Background(), req)
+	if !errors.Is(err, analysis.ErrIncompleteCoverage) {
+		t.Fatalf("expected fail-on-increase auto mode to require complete PHP coverage, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "php") || !strings.Contains(err.Error(), "incomplete usage") {
+		t.Fatalf("expected PHP incomplete coverage details, got %v", err)
+	}
+}
+
 func TestExecuteAnalyseOutputFile(t *testing.T) {
 	analyzer := &fakeAnalyzer{
 		report: report.Report{
@@ -119,6 +153,48 @@ func TestExecuteAnalyseOutputFile(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"name": "lodash"`) {
 		t.Fatalf("expected analyse JSON content, got %q", string(data))
+	}
+}
+
+func TestExecuteAnalyseRejectsAbsoluteOutputUnderRequestedRepoSymlinkOutsideWorkingDirectory(t *testing.T) {
+	repo := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside")
+	if err := os.MkdirAll(filepath.Join(outside, "nested"), 0o755); err != nil {
+		t.Fatalf("mkdir outside nested: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(repo, "reports")); err != nil {
+		t.Fatalf("create repo reports symlink: %v", err)
+	}
+	cwd := t.TempDir()
+	chdirCanonicalWorkspace(t, cwd)
+
+	analyzer := &fakeAnalyzer{
+		report: report.Report{
+			RepoPath: repo,
+			Dependencies: []report.DependencyReport{
+				{Name: "lodash", UsedExportsCount: 1, TotalExportsCount: 2, UsedPercent: 50},
+			},
+		},
+	}
+	application := &App{Analyzer: analyzer, Formatter: report.NewFormatter()}
+	outputPath := filepath.Join(repo, "reports", "nested", "analyse.json")
+
+	req := DefaultRequest()
+	req.Mode = ModeAnalyse
+	req.RepoPath = repo
+	req.Analyse.TopN = 1
+	req.Analyse.Format = report.FormatJSON
+	req.Analyse.OutputPath = outputPath
+
+	_, err := application.Execute(context.Background(), req)
+	if err == nil || !strings.Contains(err.Error(), "output root contains symlink") {
+		t.Fatalf("expected repo-root symlink rejection, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(outside, "nested", "analyse.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected outside analyse output to remain absent, got err=%v", statErr)
 	}
 }
 
@@ -224,6 +300,68 @@ func TestExecuteAnalyseLockfileDriftWarnPolicy(t *testing.T) {
 	}
 }
 
+func TestExecuteAnalyseLockfileDriftWarnPolicyToleratesOversizedManifestInspection(t *testing.T) {
+	output, analyzer, err := executeAnalyseWithOversizedManifestInspection(t, "warn")
+	if err != nil {
+		t.Fatalf("execute analyse with oversized lockfile drift warn: %v", err)
+	}
+	if !analyzer.called {
+		t.Fatalf("expected warn-mode analysis to continue after oversized manifest inspection")
+	}
+	if !strings.Contains(output, "unable to safely inspect manifest during lockfile drift analysis") {
+		t.Fatalf("expected oversized manifest warning in output, got %q", output)
+	}
+	if !strings.Contains(output, "file exceeds size limit") {
+		t.Fatalf("expected oversized manifest size-limit detail in output, got %q", output)
+	}
+}
+
+func TestExecuteAnalyseLockfileDriftWarnPolicyPreservesEarlierDirectoryDriftBeforeOversizedManifestInspection(t *testing.T) {
+	output, analyzer, err := executeAnalyseWithLockfileDriftSetup(t, "warn", func(repo string) {
+		writeFile(t, filepath.Join(repo, "a-drift", manifestFileName), demoPackageJSON)
+		writeFile(t, filepath.Join(repo, "a-drift", lockfileName), demoPackageJSON)
+		writeFile(t, filepath.Join(repo, "z-oversized", pyprojectManifestName), oversizedManifestBody("[tool.poetry]\nname = \"demo\"\n", "# filler\n", 8))
+		writeFile(t, filepath.Join(repo, "z-oversized", poetryLockName), "# lock\n")
+		initGitRepo(t, repo)
+		writeFile(t, filepath.Join(repo, "a-drift", manifestFileName), demoPackageJSONUpdated)
+	})
+	if err != nil {
+		t.Fatalf("execute analyse with earlier drift plus oversized manifest warn: %v", err)
+	}
+	if !analyzer.called {
+		t.Fatalf("expected warn-mode analysis to continue after earlier drift plus oversized manifest inspection")
+	}
+	if !strings.Contains(output, "a-drift: package.json changed while no matching lockfile changed") {
+		t.Fatalf("expected earlier lockfile drift warning in output, got %q", output)
+	}
+	if !strings.Contains(output, "unable to safely inspect manifest during lockfile drift analysis") {
+		t.Fatalf("expected oversized manifest warning in output, got %q", output)
+	}
+}
+
+func TestExecuteAnalyseLockfileDriftWarnPolicyPreservesSameDirectoryDriftBeforeOversizedManifestInspection(t *testing.T) {
+	output, analyzer, err := executeAnalyseWithLockfileDriftSetup(t, "warn", func(repo string) {
+		writeFile(t, filepath.Join(repo, manifestFileName), demoPackageJSON)
+		writeFile(t, filepath.Join(repo, lockfileName), demoPackageJSON)
+		writeFile(t, filepath.Join(repo, pyprojectManifestName), oversizedManifestBody("[tool.poetry]\nname = \"demo\"\n", "# filler\n", 8))
+		writeFile(t, filepath.Join(repo, poetryLockName), "# lock\n")
+		initGitRepo(t, repo)
+		writeFile(t, filepath.Join(repo, manifestFileName), demoPackageJSONUpdated)
+	})
+	if err != nil {
+		t.Fatalf("execute analyse with same-directory drift plus oversized manifest warn: %v", err)
+	}
+	if !analyzer.called {
+		t.Fatalf("expected warn-mode analysis to continue after same-directory drift plus oversized manifest inspection")
+	}
+	if !strings.Contains(output, "package.json changed while no matching lockfile changed") {
+		t.Fatalf("expected same-directory lockfile drift warning in output, got %q", output)
+	}
+	if !strings.Contains(output, "unable to safely inspect manifest during lockfile drift analysis") {
+		t.Fatalf("expected oversized manifest warning in output, got %q", output)
+	}
+}
+
 func TestExecuteAnalyseLockfileDriftFailPolicy(t *testing.T) {
 	repo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/demo\n\ngo 1.22\n\nrequire github.com/some/dep v1.0.0\n"), 0o600); err != nil {
@@ -251,6 +389,59 @@ func TestExecuteAnalyseLockfileDriftFailPolicy(t *testing.T) {
 	if analyzer.called {
 		t.Fatalf("expected pre-analysis lockfile check to fail before analyzer execution")
 	}
+}
+
+func TestExecuteAnalyseLockfileDriftFailPolicyRejectsOversizedManifestInspection(t *testing.T) {
+	_, analyzer, err := executeAnalyseWithOversizedManifestInspection(t, "fail")
+	if !errors.Is(err, safeio.ErrFileTooLarge) {
+		t.Fatalf("expected oversized manifest inspection to remain fatal in fail mode, got %v", err)
+	}
+	if analyzer.called {
+		t.Fatalf("expected fail-mode oversized manifest inspection to stop before analyzer execution")
+	}
+}
+
+func executeAnalyseWithOversizedManifestInspection(t *testing.T, policy string) (string, *fakeAnalyzer, error) {
+	return executeAnalyseWithLockfileDriftSetup(t, policy, func(repo string) {
+		if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte(oversizedGoModManifestBody()), 0o600); err != nil {
+			t.Fatalf("write go.mod: %v", err)
+		}
+	})
+}
+
+func newAnalyseLockfileDriftTestApp() (*App, *fakeAnalyzer) {
+	analyzer := &fakeAnalyzer{
+		report: report.Report{
+			RepoPath: ".",
+			Dependencies: []report.DependencyReport{
+				{Name: "dep", UsedExportsCount: 1, TotalExportsCount: 2, UsedPercent: 50},
+			},
+		},
+	}
+	return &App{Analyzer: analyzer, Formatter: report.NewFormatter()}, analyzer
+}
+
+func executeAnalyseWithLockfileDriftSetup(t *testing.T, policy string, setup func(repo string)) (string, *fakeAnalyzer, error) {
+	t.Helper()
+
+	repo := t.TempDir()
+	setup(repo)
+	application, analyzer := newAnalyseLockfileDriftTestApp()
+
+	req := DefaultRequest()
+	req.Mode = ModeAnalyse
+	req.RepoPath = repo
+	req.Analyse.TopN = 1
+	req.Analyse.Format = report.FormatJSON
+	req.Analyse.Thresholds.LockfileDriftPolicy = policy
+
+	output, err := application.Execute(context.Background(), req)
+	return output, analyzer, err
+}
+
+func oversizedGoModManifestBody() string {
+	return "module example.com/demo\n\ngo 1.22\n\nrequire github.com/some/dep v1.0.0\n" +
+		strings.Repeat("// filler\n", oversizedLockfileDriftManifestBytes/10)
 }
 
 func TestExecuteAnalyseReturnsFormattedOutputWhenSaveBaselineValidationFails(t *testing.T) {
@@ -401,5 +592,65 @@ func TestExecuteAnalyseBootstrapBaselineStoreOnFirstSave(t *testing.T) {
 	}
 	if _, err := os.Stat(report.BaselineSnapshotPath(baselineStore, resolveCurrentBaselineKey("."))); err != nil {
 		t.Fatalf("expected initial baseline snapshot to be written: %v", err)
+	}
+}
+
+func TestCompleteAnalyseExecutionPrefersRunErrorOverFeatureValidationError(t *testing.T) {
+	application := &App{Formatter: report.NewFormatter()}
+	runErr := errors.New("post-stage failed")
+	req := AnalyseRequest{Format: report.FormatCycloneDX}
+
+	_, err := application.completeAnalyseExecution(context.Background(), "", req, report.Report{}, runErr)
+	if !errors.Is(err, runErr) {
+		t.Fatalf("expected run error to win, got %v", err)
+	}
+}
+
+func TestCompleteAnalyseExecutionReturnsFeatureValidationErrorWithoutRunError(t *testing.T) {
+	application := &App{Formatter: report.NewFormatter()}
+	req := AnalyseRequest{Format: report.FormatCycloneDX}
+
+	_, err := application.completeAnalyseExecution(context.Background(), "", req, report.Report{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "requires --enable-feature") {
+		t.Fatalf("expected feature validation error, got %v", err)
+	}
+}
+
+func TestCompleteAnalyseExecutionPrefersRunErrorOverFormatError(t *testing.T) {
+	application := &App{Formatter: report.NewFormatter()}
+	runErr := errors.New("post-stage failed")
+	req := AnalyseRequest{Format: report.Format("weird")}
+
+	_, err := application.completeAnalyseExecution(context.Background(), "", req, report.Report{}, runErr)
+	if !errors.Is(err, runErr) {
+		t.Fatalf("expected run error to win, got %v", err)
+	}
+}
+
+func TestCompleteAnalyseExecutionReturnsFormatErrorWithoutRunError(t *testing.T) {
+	application := &App{Formatter: report.NewFormatter()}
+	req := AnalyseRequest{Format: report.Format("weird")}
+
+	_, err := application.completeAnalyseExecution(context.Background(), "", req, report.Report{}, nil)
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "unknown format") {
+		t.Fatalf("expected format error, got %v", err)
+	}
+}
+
+func TestCompleteAnalyseExecutionReturnsPersistError(t *testing.T) {
+	application := &App{Formatter: report.NewFormatter()}
+	workspace := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(workspace, "reports")); err != nil {
+		t.Fatalf("create reports symlink: %v", err)
+	}
+	req := AnalyseRequest{
+		Format:     report.FormatJSON,
+		OutputPath: filepath.Join(workspace, "reports", "analyse.json"),
+	}
+
+	_, err := application.completeAnalyseExecution(context.Background(), workspace, req, report.Report{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "output root contains symlink") {
+		t.Fatalf("expected persist error, got %v", err)
 	}
 }

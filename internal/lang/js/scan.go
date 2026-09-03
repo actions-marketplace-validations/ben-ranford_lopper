@@ -49,8 +49,9 @@ type FileScan struct {
 }
 
 type ScanResult struct {
-	Files    []FileScan
-	Warnings []string
+	Files           []FileScan
+	Warnings        []string
+	UsageIncomplete bool
 }
 
 var supportedExtensions = map[string]bool{
@@ -72,6 +73,10 @@ var skipDirectories = map[string]bool{
 }
 
 func ScanRepo(ctx context.Context, repoPath string) (ScanResult, error) {
+	return ScanRepoWithExcludedPaths(ctx, repoPath, nil)
+}
+
+func ScanRepoWithExcludedPaths(ctx context.Context, repoPath string, excludedPaths map[string]struct{}) (ScanResult, error) {
 	result := ScanResult{}
 	if repoPath == "" {
 		return result, errors.New("repo path is empty")
@@ -79,9 +84,10 @@ func ScanRepo(ctx context.Context, repoPath string) (ScanResult, error) {
 
 	parser := newSourceParser()
 	state := scanRepoState{
-		parser:   parser,
-		repoPath: repoPath,
-		result:   &result,
+		parser:        parser,
+		repoPath:      repoPath,
+		result:        &result,
+		excludedPaths: excludedPaths,
 	}
 
 	err := filepath.WalkDir(repoPath, func(path string, entry fs.DirEntry, err error) error {
@@ -102,7 +108,17 @@ func ScanRepo(ctx context.Context, repoPath string) (ScanResult, error) {
 		result.Warnings = append(result.Warnings, "no JS/TS files found for analysis")
 	}
 
+	if state.oversizedCount > 0 {
+		result.UsageIncomplete = true
+		warning := fmt.Sprintf("skipped %d oversized JS/TS file(s) exceeding the %d-byte limit", state.oversizedCount, maxScannableJSFile)
+		if len(state.oversizedFiles) > 0 {
+			warning = fmt.Sprintf("%s: %s", warning, strings.Join(state.oversizedFiles, ", "))
+		}
+		result.Warnings = append(result.Warnings, warning)
+	}
+
 	if state.parseErrorCount > 0 {
+		result.UsageIncomplete = true
 		warning := fmt.Sprintf("parse errors in %d file(s)", state.parseErrorCount)
 		if len(state.parseErrorFiles) > 0 {
 			warning = fmt.Sprintf("%s: %s", warning, strings.Join(state.parseErrorFiles, ", "))

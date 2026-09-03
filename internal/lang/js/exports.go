@@ -6,10 +6,11 @@ import (
 )
 
 type ExportSurface struct {
-	Names            map[string]struct{}
-	IncludesWildcard bool
-	EntryPoints      []string
-	Warnings         []string
+	Names              map[string]struct{}
+	IncludesWildcard   bool
+	EntryPoints        []string
+	Warnings           []string
+	CoverageIncomplete bool
 }
 
 type packageJSON struct {
@@ -105,6 +106,7 @@ func resolveDependencyExports(req dependencyExportRequest) (ExportSurface, error
 
 	pkg, warnings, err := loadPackageJSONForSurface(depPath)
 	if err != nil {
+		surface.CoverageIncomplete = true
 		surface.Warnings = append(surface.Warnings, warnings...)
 		return surface, nil
 	}

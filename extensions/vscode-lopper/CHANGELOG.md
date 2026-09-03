@@ -1,6 +1,29 @@
 # Changelog
 
-## 1.8.1 (Unreleased)
+## 1.8.6 (2026-09-01)
+
+- Updated VS Code behavior: normalize managed binary release tags
+
+## 1.8.5 (2026-08-12)
+
+- Updated VS Code behavior: chore(vscode): add extension icon (#1477).
+- Updated VS Code behavior: short-circuit untrusted local binary checks
+
+## 1.8.4 (2026-07-31)
+
+- Added vulnerability findings to dependency details and newly reachable vulnerabilities to baseline comparisons, including affected and unevaluable version status.
+- Hid findings covered by active accepted-risk, not-affected, or resolved exception decisions while keeping expired and unresolved findings visible.
+- Updated the bundled `tar` dependency to 7.5.22.
+
+## 1.8.3 (2026-07-22)
+
+- Updated the bundled `tar` dependency to 7.5.21.
+
+## 1.8.2 (2026-07-20)
+
+- Rejected workspace-local symlink binaries in untrusted workspaces, even when their targets resolve outside the workspace root.
+
+## 1.8.1 (2026-07-14)
 
 - Graduated Python unittest and uv runner profiles plus VS Code preview-capability routing to stable, default-on features with explicit rollback support.
 - Added safe per-workspace preview capability controls, CycloneDX JSON export, and Python runtime-aware refresh.

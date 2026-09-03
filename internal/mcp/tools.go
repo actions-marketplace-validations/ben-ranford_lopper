@@ -8,7 +8,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	slashpath "path"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -129,9 +132,16 @@ type resolvedToolRequest struct {
 	policySources      []string
 	policyTrace        []report.PolicyMergeTrace
 	advisorySourcePath string
+	advisorySourceRoot string
 	baselinePath       string
 	baselineKey        string
 	currentKey         string
+}
+
+type cachePathFilesystem struct {
+	lstat        func(string) (os.FileInfo, error)
+	stat         func(string) (os.FileInfo, error)
+	evalSymlinks func(string) (string, error)
 }
 
 func (s *Server) tools() []toolSpec {
@@ -247,7 +257,7 @@ func (s *Server) runAnalysisTool(ctx context.Context, rawArgs json.RawMessage, k
 		return analysisErrorResult(err)
 	}
 	if resolved.advisorySourcePath != "" {
-		advisories, err := advisory.Load(resolved.advisorySourcePath)
+		advisories, err := advisory.LoadWithinRoot(resolved.advisorySourceRoot, resolved.advisorySourcePath)
 		if err != nil {
 			return analysisErrorResult(err)
 		}
@@ -308,7 +318,7 @@ func (s *Server) resolveAnalysisRequest(ctx context.Context, args analysisToolAr
 	if err != nil {
 		return resolvedToolRequest{}, err
 	}
-	advisorySourcePath := resolveAdvisorySourcePath(loadResult, args)
+	advisorySourcePath, advisorySourceRoot := resolveAdvisorySource(loadResult, args)
 	if err := validateAnalysisVulnerabilityFeature(features, thresholdsValue, advisorySourcePath); err != nil {
 		return resolvedToolRequest{}, err
 	}
@@ -319,6 +329,7 @@ func (s *Server) resolveAnalysisRequest(ctx context.Context, args analysisToolAr
 		policySources:      policySources,
 		policyTrace:        policyTrace,
 		advisorySourcePath: advisorySourcePath,
+		advisorySourceRoot: advisorySourceRoot,
 		baselinePath:       baselinePath,
 		baselineKey:        baselineKey,
 		currentKey:         currentKey,
@@ -373,6 +384,7 @@ func newAnalysisRequest(args analysisToolArguments, req analysisRequestContext) 
 	lowConfidence := req.thresholds.LowConfidenceWarningPercent
 	minUsage := req.thresholds.MinUsagePercentForRecommendations
 	weights := thresholds.RemovalCandidateWeights(req.thresholds)
+	cacheOptions := readOnlyMCPAnalysisCacheOptions(req.repoPath, args.CacheEnabled, args.CachePath)
 	return analysis.Request{
 		RepoPath:                          req.repoPath,
 		Dependency:                        req.dependency,
@@ -391,12 +403,135 @@ func newAnalysisRequest(args analysisToolArguments, req analysisRequestContext) 
 		RemovalCandidateWeights:           &weights,
 		LicenseDenyList:                   append([]string{}, req.thresholds.LicenseDenyList...),
 		IncludeRegistryProvenance:         req.thresholds.LicenseIncludeRegistryProvenance,
-		Cache: &analysis.CacheOptions{
-			Enabled:  cacheEnabled(args.CacheEnabled),
-			Path:     strings.TrimSpace(args.CachePath),
-			ReadOnly: args.CacheReadOnly,
-		},
+		Cache:                             cacheOptions,
 	}
+}
+
+func readOnlyMCPAnalysisCacheOptions(repoPath string, enabled *bool, cachePath string) *analysis.CacheOptions {
+	trimmedPath := strings.TrimSpace(cachePath)
+	options := &analysis.CacheOptions{
+		Enabled:  cacheEnabled(enabled),
+		Path:     trimmedPath,
+		ReadOnly: true,
+	}
+	if !options.Enabled {
+		return options
+	}
+	if trimmedPath != "" && pathContainsTraversalComponent(trimmedPath) {
+		options.Enabled = false
+		return options
+	}
+	resolvedPath := trimmedPath
+	if resolvedPath == "" {
+		resolvedPath = filepath.Join(repoPath, ".lopper-cache")
+	}
+	options.ResolvedPath = resolvedPath
+	if !cachePathReadyForReadOnly(resolvedPath) {
+		options.Enabled = false
+	}
+	return options
+}
+
+func cachePathReadyForReadOnly(cachePath string) bool {
+	return cachePathReadyForReadOnlyForGOOS(runtime.GOOS, cachePath, defaultCachePathFilesystem())
+}
+
+func cachePathReadyForReadOnlyForGOOS(goos, cachePath string, filesystem cachePathFilesystem) bool {
+	filesystem = normalizeCachePathFilesystem(filesystem)
+	if pathContainsSymlinkWithFilesystem(cachePath, filesystem) && !trustedReadOnlyCacheAliasForGOOSWithFilesystem(goos, cachePath, filesystem) {
+		return false
+	}
+	for _, dirName := range []string{"keys", "objects"} {
+		info, err := filesystem.stat(filepath.Join(cachePath, dirName))
+		if err != nil || !info.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
+func trustedReadOnlyCacheAlias(cachePath string) bool {
+	return trustedReadOnlyCacheAliasForGOOS(runtime.GOOS, cachePath)
+}
+
+func trustedReadOnlyCacheAliasForGOOS(goos, cachePath string) bool {
+	return trustedReadOnlyCacheAliasForGOOSWithResolver(goos, cachePath, filepath.EvalSymlinks)
+}
+
+func trustedReadOnlyCacheAliasForGOOSWithResolver(goos, cachePath string, resolveSymlinks func(string) (string, error)) bool {
+	return trustedReadOnlyCacheAliasForGOOSWithFilesystem(goos, cachePath, cachePathFilesystem{evalSymlinks: resolveSymlinks})
+}
+
+func trustedReadOnlyCacheAliasForGOOSWithFilesystem(goos, cachePath string, filesystem cachePathFilesystem) bool {
+	filesystem = normalizeCachePathFilesystem(filesystem)
+	if goos != "darwin" || !strings.HasPrefix(cachePath, "/") {
+		return false
+	}
+	absPath := slashpath.Clean(cachePath)
+	if absPath != "/tmp" && !strings.HasPrefix(absPath, "/tmp/") {
+		return false
+	}
+	resolvedPath, err := filesystem.evalSymlinks(absPath)
+	if err != nil {
+		return false
+	}
+	return resolvedPath == "/private"+absPath
+}
+
+func pathContainsSymlinkWithFilesystem(path string, filesystem cachePathFilesystem) bool {
+	filesystem = normalizeCachePathFilesystem(filesystem)
+	current := filepath.Clean(path)
+	for {
+		info, err := filesystem.lstat(current)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return true
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return false
+		}
+		current = parent
+	}
+}
+
+func defaultCachePathFilesystem() cachePathFilesystem {
+	return cachePathFilesystem{
+		lstat:        os.Lstat,
+		stat:         os.Stat,
+		evalSymlinks: filepath.EvalSymlinks,
+	}
+}
+
+func normalizeCachePathFilesystem(filesystem cachePathFilesystem) cachePathFilesystem {
+	defaults := defaultCachePathFilesystem()
+	if filesystem.lstat == nil {
+		filesystem.lstat = defaults.lstat
+	}
+	if filesystem.stat == nil {
+		filesystem.stat = defaults.stat
+	}
+	if filesystem.evalSymlinks == nil {
+		filesystem.evalSymlinks = defaults.evalSymlinks
+	}
+	return filesystem
+}
+
+func pathContainsTraversalComponent(path string) bool {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return false
+	}
+	path = path[len(filepath.VolumeName(path)):]
+	parts := strings.FieldsFunc(path, func(r rune) bool {
+		if r < 0 || r > 0xff {
+			return false
+		}
+		return os.IsPathSeparator(uint8(r))
+	})
+	return slices.Contains(parts, "..")
 }
 
 func (s *Server) runListLanguagesTool(ctx context.Context, rawArgs json.RawMessage) toolCallResult {
@@ -636,11 +771,11 @@ func mcpPolicyTrace(args analysisToolArguments) []report.PolicyMergeTrace {
 	return trace
 }
 
-func resolveAdvisorySourcePath(loadResult thresholds.LoadResult, args analysisToolArguments) string {
+func resolveAdvisorySource(loadResult thresholds.LoadResult, args analysisToolArguments) (string, string) {
 	if path := strings.TrimSpace(args.AdvisorySourcePath); path != "" {
-		return path
+		return path, ""
 	}
-	return strings.TrimSpace(loadResult.AdvisorySourcePath)
+	return strings.TrimSpace(loadResult.AdvisorySourcePath), strings.TrimSpace(loadResult.AdvisorySourceTrustRoot)
 }
 
 func validateAnalysisVulnerabilityFeature(features featureflags.Set, values thresholds.Values, advisorySourcePath string) error {
@@ -902,6 +1037,11 @@ func summarizeReport(kind analysisToolKind, reportData report.Report) string {
 
 func analysisInputSchema(requireDependency, allowDependency, allowTopN, requireBaseline bool) map[string]any {
 	properties := commonAnalysisProperties()
+	properties["cacheReadOnly"] = map[string]any{
+		"type":        "boolean",
+		"default":     true,
+		"description": "Read-only MCP analysis never writes cache entries; false is ignored.",
+	}
 	required := []string{"repoPath"}
 	if allowDependency {
 		properties["dependency"] = map[string]any{"type": "string"}
@@ -944,7 +1084,7 @@ func commonAnalysisProperties() map[string]any {
 		"disableFeatures":                   stringArraySchema(),
 		"cacheEnabled":                      map[string]any{"type": "boolean", "default": true},
 		"cachePath":                         map[string]any{"type": "string"},
-		"cacheReadOnly":                     map[string]any{"type": "boolean", "default": false},
+		"cacheReadOnly":                     map[string]any{"type": "boolean"},
 		"runtimeProfile":                    map[string]any{"type": "string", "enum": []string{"node-import", "node-require", "browser-import", "browser-require"}, "default": defaultRuntimeProfile},
 		"runtimeTracePath":                  map[string]any{"type": "string"},
 		"advisorySourcePath":                map[string]any{"type": "string", "description": "Local JSON or YAML advisory file used to attach vulnerability findings without network access."},

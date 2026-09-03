@@ -2,10 +2,16 @@ package model
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/xeipuuv/gojsonschema"
 )
 
 func TestReportJSONContractRoundTrip(t *testing.T) {
@@ -25,6 +31,26 @@ func TestReportJSONContractRoundTrip(t *testing.T) {
 	}
 }
 
+func TestVulnerabilityVersionStatusJSONFieldsAreOptional(t *testing.T) {
+	payload, err := json.Marshal(struct {
+		Finding VulnerabilityFinding `json:"finding"`
+		Delta   VulnerabilityDelta   `json:"delta"`
+	}{})
+	if err != nil {
+		t.Fatalf("marshal empty vulnerability contracts: %v", err)
+	}
+
+	var root map[string]any
+	if err := json.Unmarshal(payload, &root); err != nil {
+		t.Fatalf("unmarshal empty vulnerability contracts: %v", err)
+	}
+	for _, key := range []string{"finding", "delta"} {
+		if _, ok := jsonObject(t, root, key)["versionStatus"]; ok {
+			t.Fatalf("expected %s.versionStatus to be optional, got %s", key, payload)
+		}
+	}
+}
+
 func TestReportJSONContractShape(t *testing.T) {
 	source := representativeReport()
 	payload, err := json.Marshal(source)
@@ -40,6 +66,7 @@ func TestReportJSONContractShape(t *testing.T) {
 	reportKeys := []string{
 		"baselineComparison",
 		"cache",
+		"coverageGaps",
 		"dependencies",
 		"effectivePolicy",
 		"effectiveThresholds",
@@ -79,8 +106,15 @@ func TestReportJSONContractShape(t *testing.T) {
 		"usedExportsCount",
 		"usedImports",
 		"usedPercent",
+		"vulnerabilities",
 	}
 	assertKeys(t, dependency, dependencyKeys...)
+	vulnerabilities := jsonArray(t, dependency, "vulnerabilities")
+	if len(vulnerabilities) != 1 {
+		t.Fatalf("vulnerabilities length = %d, want 1", len(vulnerabilities))
+	}
+	vulnerability := jsonObjectValue(t, vulnerabilities[0], "dependencies[0].vulnerabilities[0]")
+	assertKeys(t, vulnerability, "advisoryId", "decision", "evidence", "fixedVersion", "package", "priority", "priorityScore", "reachable", "severity", "source", "versionStatus")
 
 	summary := jsonObject(t, root, "summary")
 	summaryKeys := []string{
@@ -100,7 +134,9 @@ func TestReportJSONContractShape(t *testing.T) {
 		"baselineKey",
 		"currentKey",
 		"dependencies",
+		"newCoverageGaps",
 		"newDeniedLicenses",
+		"newReachableVulnerabilities",
 		"regressions",
 		"runtimeRegressions",
 		"summaryDelta",
@@ -112,6 +148,12 @@ func TestReportJSONContractShape(t *testing.T) {
 	assertKeys(t, dependencyDelta, "deniedIntroduced", "estimatedUnusedBytesDelta", "kind", "language", "name", "runtimeDelta", "totalExportsCountDelta", "usedExportsCountDelta", "usedPercentDelta", "wastePercentDelta")
 	runtimeDelta := jsonObject(t, dependencyDelta, "runtimeDelta")
 	assertKeys(t, runtimeDelta, "baselineCorrelation", "baselineLoadCount", "baselinePresent", "changeTypes", "comparable", "currentCorrelation", "currentLoadCount", "currentPresent", "loadCountDelta", "modulesAdded", "newRuntimeLoads", "runtimeOnlyRegression")
+	reachableVulnerabilityDeltas := jsonArray(t, baselineComparison, "newReachableVulnerabilities")
+	if len(reachableVulnerabilityDeltas) != 1 {
+		t.Fatalf("newReachableVulnerabilities length = %d, want 1", len(reachableVulnerabilityDeltas))
+	}
+	reachableVulnerabilityDelta := jsonObjectValue(t, reachableVulnerabilityDeltas[0], "baselineComparison.newReachableVulnerabilities[0]")
+	assertKeys(t, reachableVulnerabilityDelta, "advisoryId", "evidence", "fixedVersion", "language", "name", "package", "priority", "priorityScore", "severity", "source", "versionStatus")
 
 	reachability := jsonObject(t, dependency, "reachabilityConfidence")
 	assertKeys(t, reachability, "model", "rationaleCodes", "score", "signals", "summary")
@@ -119,6 +161,56 @@ func TestReportJSONContractShape(t *testing.T) {
 	removalCandidate := jsonObject(t, dependency, "removalCandidate")
 	assertKeys(t, removalCandidate, "confidence", "impact", "rationale", "score", "usage", "weights")
 	assertKeys(t, jsonObject(t, removalCandidate, "weights"), "confidence", "impact", "usage")
+	if got, _ := root["schemaVersion"].(string); got != SchemaVersion {
+		t.Fatalf("expected schemaVersion %q, got %q", SchemaVersion, got)
+	}
+	if SchemaVersion == "0.1.0" {
+		t.Fatalf("expected identity-capable reports to use a bumped schema version, got %q", SchemaVersion)
+	}
+}
+
+func TestReportJSONContractMatchesPublicSchema(t *testing.T) {
+	source := representativeReport()
+	payload, err := json.Marshal(source)
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+
+	schemaPath := reportSchemaFilePath(t)
+	schemaPayload, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("read report schema: %v", err)
+	}
+
+	var schemaDocument struct {
+		Properties map[string]struct {
+			Const string `json:"const"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(schemaPayload, &schemaDocument); err != nil {
+		t.Fatalf("decode report schema: %v", err)
+	}
+	if got := schemaDocument.Properties["schemaVersion"].Const; got != SchemaVersion {
+		t.Fatalf("docs/report-schema.json schemaVersion const = %q, want %q", got, SchemaVersion)
+	}
+
+	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaPayload))
+	if err != nil {
+		t.Fatalf("compile report schema: %v", err)
+	}
+	result, err := schema.Validate(gojsonschema.NewBytesLoader(payload))
+	if err != nil {
+		t.Fatalf("validate report schema: %v", err)
+	}
+	if result.Valid() {
+		return
+	}
+
+	messages := make([]string, 0, len(result.Errors()))
+	for _, item := range result.Errors() {
+		messages = append(messages, item.String())
+	}
+	t.Fatalf("representative report failed public schema validation: %s", strings.Join(messages, "; "))
 }
 
 func representativeReport() Report {
@@ -201,7 +293,7 @@ func representativeReport() Report {
 					},
 				},
 				Codemod: &CodemodReport{
-					Mode: "suggest",
+					Mode: "suggest-only",
 					Suggestions: []CodemodSuggestion{
 						{
 							Language:          "js-ts",
@@ -263,6 +355,23 @@ func representativeReport() Report {
 					Confidence: "high",
 					Signals:    []string{"lockfile"},
 				},
+				Vulnerabilities: []VulnerabilityFinding{{
+					AdvisoryID:    "GHSA-example",
+					Package:       "lodash",
+					Severity:      "high",
+					VersionStatus: "unevaluable",
+					FixedVersion:  "4.17.22",
+					Source:        "security-team",
+					Priority:      "critical",
+					PriorityScore: 95,
+					Reachable:     true,
+					Decision: &VulnerabilityExceptionDecision{
+						Status:        "under-investigation",
+						Justification: "requires_configuration",
+						Reason:        "triage pending",
+					},
+					Evidence: []string{"version_match: package matched but installed version could not be evaluated"},
+				}},
 			},
 		},
 		UsageUncertainty: &UsageUncertainty{
@@ -303,6 +412,12 @@ func representativeReport() Report {
 			RemovalCandidateWeights: RemovalCandidateWeights{Usage: 0.5, Impact: 0.3, Confidence: 0.2},
 			License:                 LicensePolicy{Deny: []string{"GPL-3.0"}, FailOnDenied: true, IncludeRegistryProvenance: true},
 		},
+		CoverageGaps: []CoverageGap{{
+			Code:     "ruby-oversized-gemspec-declaration",
+			Language: "ruby",
+			Path:     "gems/oversized.gem\u017fpec",
+			Evidence: []string{"skipped gems/oversized.gem\u017fpec because it exceeds 1048576 bytes"},
+		}},
 		Warnings:             []string{"dynamic import detected"},
 		WasteIncreasePercent: &wasteIncreasePercent,
 		BaselineComparison: &BaselineComparison{
@@ -320,8 +435,27 @@ func representativeReport() Report {
 			Dependencies:       []DependencyDelta{delta},
 			Regressions:        []DependencyDelta{delta},
 			RuntimeRegressions: []DependencyDelta{delta},
-			NewDeniedLicenses:  []DeniedLicenseDelta{{Language: "js", Name: "lodash", SPDX: "MIT"}},
-			UnchangedRows:      1,
+			NewCoverageGaps: []CoverageGap{{
+				Code:     "ruby-oversized-gemspec-declaration",
+				Language: "ruby",
+				Path:     "gems/oversized.gem\u017fpec",
+				Evidence: []string{"skipped gems/oversized.gem\u017fpec because it exceeds 1048576 bytes"},
+			}},
+			NewDeniedLicenses: []DeniedLicenseDelta{{Language: "js", Name: "lodash", SPDX: "MIT"}},
+			NewReachableVulnerabilities: []VulnerabilityDelta{{
+				Language:      "js",
+				Name:          "lodash",
+				AdvisoryID:    "GHSA-example",
+				Package:       "lodash",
+				Severity:      "high",
+				VersionStatus: "unevaluable",
+				FixedVersion:  "4.17.22",
+				Source:        "security-team",
+				Priority:      "critical",
+				PriorityScore: 95,
+				Evidence:      []string{"version_match: package matched but installed version could not be evaluated"},
+			}},
+			UnchangedRows: 1,
 		},
 	}
 }
@@ -373,4 +507,14 @@ func jsonArray(t *testing.T, object map[string]any, key string) []any {
 		t.Fatalf("%s has type %T, want array", key, value)
 	}
 	return array
+}
+
+func reportSchemaFilePath(t *testing.T) string {
+	t.Helper()
+
+	_, filename, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("resolve current test file: runtime.Caller failed")
+	}
+	return filepath.Join(filepath.Dir(filename), "..", "..", "..", "docs", "report-schema.json")
 }

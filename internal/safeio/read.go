@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"path/filepath"
 )
 
 var ErrFileTooLarge = errors.New("file exceeds size limit")
@@ -19,6 +18,14 @@ func (r *rootedReadCloser) Read(p []byte) (int, error) {
 	return r.file.Read(p)
 }
 
+func (r *rootedReadCloser) ReadAt(p []byte, offset int64) (int, error) {
+	readerAt, ok := r.file.(io.ReaderAt)
+	if !ok {
+		return 0, errors.New("file does not support random access")
+	}
+	return readerAt.ReadAt(p, offset)
+}
+
 func (r *rootedReadCloser) Close() error {
 	return errors.Join(r.file.Close(), r.root.Close())
 }
@@ -26,6 +33,41 @@ func (r *rootedReadCloser) Close() error {
 // ReadFileUnder reads targetPath only if it resolves under rootDir.
 func ReadFileUnder(rootDir, targetPath string) ([]byte, error) {
 	return ReadFileUnderLimit(rootDir, targetPath, 0)
+}
+
+// ReadFileWithinRoot reads targetPath using an already-open confined root.
+func ReadFileWithinRoot(root Root, targetPath string) (_ []byte, err error) {
+	return ReadFileWithinRootLimit(root, targetPath, 0)
+}
+
+// OpenFileWithinRoot opens targetPath using an already-open confined root.
+func OpenFileWithinRoot(root Root, targetPath string) (File, error) {
+	targetRel, err := resolveRelativeTarget(targetPath, allowRootTarget)
+	if err != nil {
+		return nil, err
+	}
+
+	file, err := OpenPinnedFile(root, targetRel)
+	if err != nil {
+		return nil, translateOpenNotExist(err, targetPath)
+	}
+	return file, nil
+}
+
+// ReadFileWithinRootLimit reads targetPath using an already-open confined root
+// and does not exceed maxBytes when a positive limit is provided.
+func ReadFileWithinRootLimit(root Root, targetPath string, maxBytes int64) (_ []byte, err error) {
+	file, err := OpenFileWithinRoot(root, targetPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := file.Close(); closeErr != nil {
+			err = errors.Join(err, closeErr)
+		}
+	}()
+
+	return readOpenedFile(file, maxBytes)
 }
 
 // ReadFileUnderLimit reads targetPath only if it resolves under rootDir and
@@ -36,9 +78,9 @@ func ReadFileUnderLimit(rootDir, targetPath string, maxBytes int64) (_ []byte, e
 		return nil, err
 	}
 
-	root, err := fileSystem.OpenRoot(target.rootAbs)
+	root, err := openReadRootNoFollow(target.rootAbs, "root")
 	if err != nil {
-		return nil, fmt.Errorf("open root: %w", err)
+		return nil, err
 	}
 	defer func() {
 		if closeErr := root.Close(); closeErr != nil {
@@ -46,7 +88,7 @@ func ReadFileUnderLimit(rootDir, targetPath string, maxBytes int64) (_ []byte, e
 		}
 	}()
 
-	file, err := root.Open(filepath.Clean(target.rel))
+	file, err := OpenPinnedFile(root, target.rel)
 	if err != nil {
 		return nil, translateOpenNotExist(err, targetPath)
 	}
@@ -66,9 +108,9 @@ func ReadFileLimit(targetPath string, maxBytes int64) (data []byte, err error) {
 		return nil, err
 	}
 
-	root, err := fileSystem.OpenRoot(target.parentDir)
+	root, err := openReadRootNoFollow(target.parentDir, "parent")
 	if err != nil {
-		return nil, fmt.Errorf("open parent root: %w", err)
+		return nil, err
 	}
 	defer func() {
 		if closeErr := root.Close(); closeErr != nil {
@@ -76,7 +118,7 @@ func ReadFileLimit(targetPath string, maxBytes int64) (data []byte, err error) {
 		}
 	}()
 
-	file, err := root.Open(target.fileName)
+	file, err := OpenPinnedFile(root, target.fileName)
 	if err != nil {
 		return nil, translateOpenNotExist(err, targetPath)
 	}
@@ -111,12 +153,12 @@ func OpenFile(targetPath string) (io.ReadCloser, error) {
 		return nil, err
 	}
 
-	root, err := fileSystem.OpenRoot(target.parentDir)
+	root, err := openReadRootNoFollow(target.parentDir, "parent")
 	if err != nil {
-		return nil, fmt.Errorf("open parent root: %w", err)
+		return nil, err
 	}
 
-	file, err := root.Open(target.fileName)
+	file, err := OpenPinnedFile(root, target.fileName)
 	if err != nil {
 		err = translateOpenNotExist(err, targetPath)
 		if closeErr := root.Close(); closeErr != nil {
@@ -125,6 +167,14 @@ func OpenFile(targetPath string) (io.ReadCloser, error) {
 		return nil, err
 	}
 	return &rootedReadCloser{file: file, root: root}, nil
+}
+
+func openReadRootNoFollow(rootDir, label string) (Root, error) {
+	root, err := fileSystem.OpenRootNoFollow(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("open %s root: %w", label, err)
+	}
+	return root, nil
 }
 
 func readOpenedFile(file File, maxBytes int64) ([]byte, error) {

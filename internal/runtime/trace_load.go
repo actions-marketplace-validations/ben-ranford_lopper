@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -11,20 +12,33 @@ import (
 	"github.com/ben-ranford/lopper/internal/safeio"
 )
 
-func Load(path string) (Trace, error) {
-	content, err := safeio.ReadFile(path)
+const maxRuntimeTraceBytes int64 = 8 * 1024 * 1024
+const maxRuntimeTraceEvents = 300000
+
+var errRuntimeTraceTooManyEvents = errors.New("runtime trace contains too many events")
+
+func Load(path string) (_ Trace, err error) {
+	data, err := safeio.ReadFileLimit(path, maxRuntimeTraceBytes)
 	if err != nil {
 		return Trace{}, err
 	}
 
 	trace := newTrace()
-	scanner := bufio.NewScanner(bytes.NewReader(content))
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	line := 0
+	eventCount := 0
 	for scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return Trace{}, err
+		}
 		line++
 		text := strings.TrimSpace(scanner.Text())
 		if text == "" {
 			continue
+		}
+		eventCount++
+		if eventCount > maxRuntimeTraceEvents {
+			return Trace{}, errRuntimeTraceTooManyEvents
 		}
 		var event Event
 		if err := json.Unmarshal([]byte(text), &event); err != nil {
@@ -131,6 +145,15 @@ func runtimeContextValue(value string) string {
 	if value == "" {
 		return ""
 	}
-	value = strings.TrimPrefix(value, fileURLPrefix)
-	return filepath.ToSlash(value)
+	value = filepath.ToSlash(value)
+	if !strings.HasPrefix(value, fileURLPrefix) {
+		return value
+	}
+	withoutPrefix := strings.TrimPrefix(value, fileURLPrefix)
+	if withoutPrefix != "" &&
+		!strings.HasPrefix(withoutPrefix, "/") &&
+		!runtimeContextWindowsDrivePath(withoutPrefix) {
+		return value
+	}
+	return withoutPrefix
 }

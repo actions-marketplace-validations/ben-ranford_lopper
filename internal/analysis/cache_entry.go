@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-const analysisCacheSchemaVersion = "v1"
+const analysisCacheSchemaVersion = "v6"
 
 type cacheEntryDescriptor struct {
 	KeyLabel    string
@@ -21,23 +21,30 @@ type cacheDigestInput struct {
 	sortKey      string
 	path         string
 	allowMissing bool
+	literal      string
 }
 
 type cacheInputDigestMemoKey struct {
 	normalizedRoot  string
 	cleanConfigPath string
+	exclusions      string
 }
 
-func (c *analysisCache) prepareEntry(req Request, adapterID, normalizedRoot string) (cacheEntryDescriptor, error) {
+func (c *analysisCache) prepareEntry(req Request, adapterID, normalizedRoot string, trueRepoPathOverride ...string) (cacheEntryDescriptor, error) {
+	return c.prepareEntryWithSchemaVersion(req, adapterID, normalizedRoot, analysisCacheSchemaVersion, trueRepoPathOverride...)
+}
+
+func (c *analysisCache) prepareEntryWithSchemaVersion(req Request, adapterID, normalizedRoot, schemaVersion string, trueRepoPathOverride ...string) (cacheEntryDescriptor, error) {
 	if c == nil || !c.options.Enabled || !c.cacheable {
 		return cacheEntryDescriptor{}, nil
 	}
 	adapterID = strings.TrimSpace(adapterID)
 	normalizedRoot = filepath.Clean(normalizedRoot)
+	stableRoot := c.stableCacheRoot(normalizedRoot)
 	baseKey := map[string]any{
-		"schema":         analysisCacheSchemaVersion,
+		"schema":         schemaVersion,
 		"adapter":        adapterID,
-		"root":           normalizedRoot,
+		"root":           stableRoot,
 		"dependency":     req.Dependency,
 		"language":       normalizeCacheLanguage(req.Language),
 		"topN":           req.TopN,
@@ -67,34 +74,54 @@ func (c *analysisCache) prepareEntry(req Request, adapterID, normalizedRoot stri
 	if len(req.LicenseDenyList) > 0 {
 		baseKey["licenseDeny"] = req.LicenseDenyList
 	}
+	if scopeIdentity := normalizedScopeCacheIdentity(req); scopeIdentity != nil {
+		baseKey["pathScope"] = scopeIdentity
+	}
 	baseKey["includeRegistryProvenance"] = req.IncludeRegistryProvenance
 	baseDigest, err := hashJSON(baseKey)
 	if err != nil {
 		return cacheEntryDescriptor{}, err
 	}
-	inputDigest, err := c.memoizedInputDigest(normalizedRoot, req.ConfigPath)
+	inputDigest, err := c.memoizedInputDigest(normalizedRoot, req.ConfigPath, c.cacheAnalysisExclusions(normalizedRoot, req, trueRepoPathOverride...))
 	if err != nil {
 		return cacheEntryDescriptor{}, err
 	}
 	return cacheEntryDescriptor{
-		KeyLabel:    adapterID + ":" + normalizedRoot,
+		KeyLabel:    adapterID + ":" + stableRoot,
 		KeyDigest:   baseDigest,
 		InputDigest: inputDigest,
 	}, nil
 }
 
-func (c *analysisCache) memoizedInputDigest(rootPath, configPath string) (string, error) {
+type scopeCacheIdentity struct {
+	Include []string `json:"include,omitempty"`
+	Exclude []string `json:"exclude,omitempty"`
+}
+
+func normalizedScopeCacheIdentity(req Request) *scopeCacheIdentity {
+	identity := &scopeCacheIdentity{
+		Include: normalizePatterns(req.IncludePatterns),
+		Exclude: normalizePatterns(req.ExcludePatterns),
+	}
+	if len(identity.Include) == 0 && len(identity.Exclude) == 0 {
+		return nil
+	}
+	return identity
+}
+
+func (c *analysisCache) memoizedInputDigest(rootPath, configPath string, exclusions cacheAnalysisExclusions) (string, error) {
 	if c.inputDigestMemo == nil {
 		c.inputDigestMemo = make(map[cacheInputDigestMemoKey]string)
 	}
 	memoKey := cacheInputDigestMemoKey{
 		normalizedRoot:  filepath.Clean(rootPath),
 		cleanConfigPath: cleanConfigPath(configPath),
+		exclusions:      strings.Join(exclusions.directories, "\x00") + "\n" + strings.Join(exclusions.files, "\x00"),
 	}
 	if digest, ok := c.inputDigestMemo[memoKey]; ok {
 		return digest, nil
 	}
-	digest, err := c.computeInputDigest(memoKey.normalizedRoot, memoKey.cleanConfigPath)
+	digest, err := c.computeInputDigestWithExclusions(memoKey.normalizedRoot, memoKey.cleanConfigPath, exclusions)
 	if err != nil {
 		return "", err
 	}
@@ -103,17 +130,31 @@ func (c *analysisCache) memoizedInputDigest(rootPath, configPath string) (string
 }
 
 func (c *analysisCache) computeInputDigest(rootPath, configPath string) (string, error) {
+	return c.computeInputDigestWithExclusions(rootPath, configPath, c.cacheAnalysisExclusions(rootPath, Request{}))
+}
+
+func (c *analysisCache) computeInputDigestWithExclusions(rootPath, configPath string, exclusions cacheAnalysisExclusions) (string, error) {
 	rootPath = filepath.Clean(rootPath)
-	files, err := c.collectRelevantFiles(rootPath)
+	files, err := c.collectRelevantFilesWithExclusions(rootPath, exclusions)
+	if err != nil {
+		return "", err
+	}
+	traversalEntries, err := collectPHPShortOpenTagTraversalEntries(rootPath, exclusions)
 	if err != nil {
 		return "", err
 	}
 
-	inputs := make([]cacheDigestInput, 0, len(files)+1)
+	inputs := make([]cacheDigestInput, 0, len(files)+len(traversalEntries)+1)
 	for _, file := range files {
 		inputs = append(inputs, cacheDigestInput{
 			sortKey: file.relativePath,
 			path:    file.absolutePath,
+		})
+	}
+	for _, entry := range traversalEntries {
+		inputs = append(inputs, cacheDigestInput{
+			sortKey: "php-short-open-tag-traversal\x00" + entry.relativePath,
+			literal: entry.kind,
 		})
 	}
 
@@ -163,7 +204,11 @@ func writeInputDigestRecord(w io.Writer, input cacheDigestInput) error {
 	if _, err := io.WriteString(w, "\x00"); err != nil {
 		return err
 	}
-	if input.allowMissing {
+	if input.literal != "" {
+		if _, err := io.WriteString(w, input.literal); err != nil {
+			return err
+		}
+	} else if input.allowMissing {
 		if err := writeFileDigestOrMissing(w, input.path); err != nil {
 			return err
 		}

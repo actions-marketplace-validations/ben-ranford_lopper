@@ -56,7 +56,8 @@ Validate the registry and release locks before opening a PR:
 go run ./tools/featureflag validate
 ```
 
-PRs titled with the `feat` Conventional Commit type must add at least one new feature flag entry, and CI rejects any newly added flag whose lifecycle is not `preview`.
+PRs that introduce opt-in behavior use `preview(scope): summary`, must add at least one new feature flag entry, and keep every new flag in the `preview` lifecycle.
+Graduation PRs use `feat(flags): graduate ...` and promote an existing flag from `preview` to `stable`; this explicit title transition is what permits the next minor release.
 The PR enforcement workflow keeps a sticky report on feature PRs and on any PR that violates the preview-lifecycle rule.
 
 ## User Activation
@@ -113,6 +114,21 @@ Use these stable names in v1.8 and later. The deprecated compatibility names rem
 | `LOP-FEAT-0020` | `vscode-preview-capability-parity` | - |
 
 `LOP-FEAT-0013`, `LOP-FEAT-0015`, and `LOP-FEAT-0017` remain preview and require explicit enablement.
+
+## v1.9 Preview Flags
+
+These v1.9 features remain preview-only and require explicit enablement:
+
+| Code | Name |
+| --- | --- |
+| `LOP-FEAT-0021` | `dependency-identity-preview` |
+| `LOP-FEAT-0022` | `advisory-osv-sync-preview` |
+| `LOP-FEAT-0023` | `vulnerability-exceptions-vex-preview` |
+| `LOP-FEAT-0024` | `spdx-sbom-export-preview` |
+| `LOP-FEAT-0025` | `dashboard-cyclonedx-portfolio-preview` |
+| `LOP-FEAT-0026` | `remediation-routing-summaries-preview` |
+| `LOP-FEAT-0027` | `action-dashboard-mode-preview` |
+| `LOP-FEAT-0028` | `dependency-surface-pr-review-preview` |
 
 ## v2 Stable Alias Migration
 

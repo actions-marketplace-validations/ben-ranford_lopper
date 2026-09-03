@@ -2,10 +2,13 @@ package runtime
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ben-ranford/lopper/internal/safeio"
 )
 
 func TestLoadTrace(t *testing.T) {
@@ -63,6 +66,21 @@ func TestLoadTracePythonLanguageEvents(t *testing.T) {
 	}
 }
 
+func TestLoadTracePythonLanguageEventsCanonicalizePyPIKeys(t *testing.T) {
+	trace, err := loadTraceFromContent(t, `{"language":"python","dependency":"My__Package","module":"My__Package.client"}`+"\n"+`{"language":"python","dependency":"my_.package","module":"my_.package.api"}`+"\n")
+	if err != nil {
+		t.Fatalf(loadTraceErrFmt, err)
+	}
+
+	key := DependencyKey{Language: runtimeLanguagePython, Name: "my-package"}
+	if got := trace.DependencyLoadsByLanguage[key]; got != 2 {
+		t.Fatalf("expected canonical my-package load count=2, got %d from %#v", got, trace.DependencyLoadsByLanguage)
+	}
+	if len(trace.DependencyLoadsByLanguage) != 1 {
+		t.Fatalf("expected one canonical Python dependency key, got %#v", trace.DependencyLoadsByLanguage)
+	}
+}
+
 func TestLoadTraceInvalidLine(t *testing.T) {
 	if _, err := loadTraceFromContent(t, "{not-json}\n"); err == nil {
 		t.Fatalf("expected parse error for invalid NDJSON")
@@ -84,6 +102,30 @@ func TestLoadTraceParseErrorIncludesLineNumber(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "line 2") {
 		t.Fatalf("expected line number in parse error, got %v", err)
+	}
+}
+
+func TestLoadTraceOversizedFile(t *testing.T) {
+	_, err := loadTraceFromContent(t, oversizedRuntimeTraceContent())
+	if !errors.Is(err, safeio.ErrFileTooLarge) {
+		t.Fatalf("expected oversized trace to fail with ErrFileTooLarge, got %v", err)
+	}
+}
+
+func TestLoadTraceTooManyEvents(t *testing.T) {
+	const maxRuntimeTraceEventsForTest = 300000
+
+	var content strings.Builder
+	for i := 0; i <= maxRuntimeTraceEventsForTest; i++ {
+		fmt.Fprintf(&content, "{\"dependency\":\"pkg-%x\"}\n", i)
+	}
+
+	_, err := loadTraceFromContent(t, content.String())
+	if err == nil {
+		t.Fatalf("expected too-many-events error")
+	}
+	if err.Error() != "runtime trace contains too many events" {
+		t.Fatalf("expected stable too-many-events error, got %v", err)
 	}
 }
 
@@ -115,4 +157,12 @@ func TestLoadTraceSkipsEventsWithoutDependencies(t *testing.T) {
 	if len(trace.DependencyLoads) != 0 || len(trace.DependencyModules) != 0 || len(trace.DependencySymbols) != 0 {
 		t.Fatalf("expected dependency-free events to be ignored, got %#v", trace)
 	}
+}
+
+func oversizedRuntimeTraceContent() string {
+	const maxRuntimeTraceBytesForTest = 8 * 1024 * 1024
+
+	line := "{\"module\":\"" + leftPadModule + "\"}\n"
+	repeat := maxRuntimeTraceBytesForTest/len(line) + 1
+	return strings.Repeat(line, repeat)
 }

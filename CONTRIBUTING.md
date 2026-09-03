@@ -9,6 +9,8 @@ Requirements:
 - Go `1.26.x`
 - `zig` (required for cross-CGO release builds)
 - `shellcheck` (required for `make ci` and git hooks)
+- Ruby (required for automation integrity YAML/JSON checks in `make ci`)
+- Node.js (required for automation integrity JavaScript syntax checks in `make ci`)
 - `golangci-lint` (optional for faster local runs; `make lint` auto-runs a pinned version)
 - `gostyle` (optional for faster local runs; `make lint` auto-runs a pinned version)
 - `actionlint` (optional for faster local runs; `make actionlint` auto-runs a pinned version)
@@ -22,8 +24,10 @@ make ci
 make demos-check
 ```
 
-`make ci` includes goroutine leak detection and the curated memory benchmark delta gate against `origin/main`.
-It also blocks newly introduced inline suppression markers in source files, so fix the underlying finding instead of adding `nosonar`, `nosec`, `nolint`, `noqa`, `eslint-disable`, `ts-ignore`, `ts-expect-error`, or coverage-bypass comments.
+`make ci` includes automation integrity validation, goroutine leak detection, and the curated memory benchmark delta gate against `origin/main`.
+The automation integrity gate requires Linux or macOS tooling with Ruby, Node.js, Python 3, and POSIX shell syntax support; Docker-based `act` runs should target Linux-backed jobs because hosted macOS runners are not available locally.
+It also tracks newly introduced inline suppression markers in source files, so fix the underlying finding instead of adding `nosonar`, `nosec`, `nolint`, `noqa`, `eslint-disable`, `ts-ignore`, `ts-expect-error`, or coverage-bypass comments.
+If an inline suppression is unavoidable, the same added line must include `rationale=<why this exception is needed>; owner=<GitHub handle or team>; remove-when=<specific removal condition>`, and CI must be able to create or update the linked GitHub tracking issue.
 If a change intentionally increases the tracked memory benchmarks beyond the configured thresholds, note that in the PR and ask a maintainer to apply the `memory-approved` label.
 
 ## VS Code Extension
@@ -85,7 +89,8 @@ Contributor rules:
 - The stable release workflow stamps `firstStableRelease` after a flag ships in a semver release so later release PRs only surface first-release preview flags.
 - Graduation requires a separate PR that changes the registry lifecycle to `stable` and states the rollout evidence.
 - Use `make feature-flag-graduate FEATURE=...` locally, or run `graduate-feature.yml`, to prepare a graduation PR.
-- PRs that use the `feat` Conventional Commit type must add at least one new feature flag entry, and new entries must stay `preview`.
+- New preview implementations use `preview(scope): summary`, add at least one new feature flag entry, and keep every new entry `preview`.
+- Graduation PRs use `feat(flags): graduate ...` and change at least one existing flag from `preview` to `stable`.
 - PRs that add, lock, or graduate a feature flag must run `go run ./tools/featureflag validate`.
 
 Reviewers should ask for a flag when the change changes default user behavior but lacks enough evidence for immediate stable rollout.
@@ -104,8 +109,11 @@ Use these commit types for changes that should appear in release notes:
 - `docs(scope): summary` for documentation-only patch releases.
 - `refactor(scope): summary` for refactoring patch releases.
 - `perf(scope): summary` for performance patch releases.
-- `feat(scope): summary` for minor releases.
+- `preview(scope): summary` for opt-in feature work that stays on the current patch release line.
+- `feat(flags): graduate ...` for feature graduation and the resulting minor release.
 - `type(scope)!: summary` or a `BREAKING CHANGE:` footer for major releases.
+
+Do not use breaking-change markers, `Release-As` footers, commit override directives, or nested commit blocks on `preview` PRs. Because squash bodies include branch commit messages, branch commit subjects must also avoid the non-preview release-note types `feat`, `fix`, `bug`, `perf`, `docs`, `refactor`, and `revert`; use `preview`, `test`, `build`, `ci`, or `chore` as appropriate. Preview work stays default-off and patch-versioned until a separate graduation PR uses `feat(flags)`.
 
 Use non-release types such as `test`, `ci`, `build`, or `chore` when the change should not by itself create a release PR.
 Good scopes include `release`, `ci`, `vscode`, `js`, `jvm`, `go`, `report`, `ui`, `runtime`, and `homebrew`.
@@ -113,6 +121,12 @@ Good scopes include `release`, `ci`, `vscode`, `js`, `jvm`, `go`, `report`, `ui`
 PR descriptions are also validated before merge.
 Keep every heading from `.github/PULL_REQUEST_TEMPLATE.md`, fill every risk field with a concrete value such as `None` or `N/A`, and check every checklist item once it has been considered.
 Generated release-please PRs keep their release-generated changelog body, but their title still has to use `chore(main): release x.y.z`.
+
+Before merging a generated release PR, audit every shipped component against the previous stable tag rather than relying only on the generated root changelog. For the VS Code extension:
+
+- Review `git diff --name-status <previous-tag>..HEAD -- extensions/vscode-lopper` and the corresponding commit log for source, manifest, and dependency changes.
+- Add a dated entry for the release version to `extensions/vscode-lopper/CHANGELOG.md` whenever the extension version changes. Summarize every user-visible behavior change and shipped dependency update; development-only dependency changes do not need user-facing notes.
+- Verify that `extensions/vscode-lopper/package.json`, the root package in `extensions/vscode-lopper/package-lock.json`, and the newest extension changelog entry all use the release version.
 
 ## Adapter docs checklist
 

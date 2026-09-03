@@ -2,6 +2,7 @@ package report
 
 import (
 	"encoding/csv"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -194,6 +195,162 @@ func TestFormatCSVDependencyNamesSanitizeFormulaPrefixes(t *testing.T) {
 			t.Fatalf("expected dependency_name %q, got %q", "'"+name, got["dependency_name"])
 		}
 	}
+}
+
+func TestFormatCSVIncludesIdentityColumnsWhenPresent(t *testing.T) {
+	reportData := Report{
+		SchemaVersion: SchemaVersion,
+		Dependencies: []DependencyReport{{
+			Language: "go",
+			Name:     "github.com/acme/lib",
+			Identity: &DependencyIdentity{
+				Ecosystem:     "golang",
+				Name:          "github.com/acme/lib",
+				Namespace:     "github.com/acme",
+				Version:       "v1.2.3",
+				VersionStatus: "resolved",
+				PURL:          "pkg:golang/github.com%2Facme%2Flib@v1.2.3",
+				PURLStatus:    "resolved",
+				Source:        "go.mod",
+				Confidence:    "high",
+				Evidence:      []string{"go.mod", "go.sum"},
+				Conflicts:     []string{"v1.2.2 from vendored metadata"},
+			},
+		}},
+	}
+
+	output, err := NewFormatter().Format(reportData, FormatCSV)
+	if err != nil {
+		t.Fatalf("format csv with identity: %v", err)
+	}
+
+	rows := readCSVRows(t, output)
+	if len(rows) != 2 {
+		t.Fatalf("expected header and one dependency row, got %d rows", len(rows))
+	}
+	header := append([]string{}, analyseCSVHeader...)
+	header = append(header, analyseCSVIdentityHeader...)
+	if !reflect.DeepEqual(rows[0], header) {
+		t.Fatalf("unexpected identity csv header: %#v", rows[0])
+	}
+	row := csvRowMap(rows[0], rows[1])
+	assertCSVRowHasValues(t, row, map[string]string{
+		"identity_ecosystem":      "golang",
+		"identity_name":           "github.com/acme/lib",
+		"identity_namespace":      "github.com/acme",
+		"identity_version":        "v1.2.3",
+		"identity_version_status": "resolved",
+		"identity_purl":           "pkg:golang/github.com%2Facme%2Flib@v1.2.3",
+		"identity_purl_status":    "resolved",
+		"identity_source":         "go.mod",
+		"identity_confidence":     "high",
+		"identity_evidence":       "go.mod|go.sum",
+		"identity_conflicts":      "v1.2.2 from vendored metadata",
+	})
+}
+
+func TestFormatCSVIncludesVulnerabilityVersionStatusInFindings(t *testing.T) {
+	reportData := Report{
+		SchemaVersion: SchemaVersion,
+		Dependencies: []DependencyReport{{
+			Language: "go",
+			Name:     "github.com/acme/lib",
+			Vulnerabilities: []VulnerabilityFinding{
+				{
+					AdvisoryID:    "GHSA-affected",
+					Package:       "github.com/acme/lib",
+					Severity:      "high",
+					Priority:      VulnerabilityPriorityHigh,
+					PriorityScore: 80,
+					Reachable:     true,
+					VersionStatus: vulnerabilityVersionAffected,
+					Source:        "osv",
+				},
+				{
+					AdvisoryID:    "GHSA-unevaluable",
+					Package:       "github.com/acme/lib",
+					Severity:      "medium",
+					Priority:      VulnerabilityPriorityMedium,
+					PriorityScore: 60,
+					Reachable:     true,
+					VersionStatus: vulnerabilityVersionUnknown,
+					FixedVersion:  "1.2.3",
+					Source:        "osv",
+				},
+			},
+		}},
+	}
+
+	output, err := NewFormatter().Format(reportData, FormatCSV)
+	if err != nil {
+		t.Fatalf("format csv with vulnerability version statuses: %v", err)
+	}
+
+	rows := readCSVRows(t, output)
+	if len(rows) != 2 {
+		t.Fatalf("expected header and one dependency row, got %d rows", len(rows))
+	}
+	row := csvRowMap(rows[0], rows[1])
+	if !strings.Contains(row["vulnerability_findings"], "GHSA-affected:github.com/acme/lib:high:high:80.0:reachable:version_status=affected:source=osv") {
+		t.Fatalf("expected affected version status in vulnerability CSV output, got %q", row["vulnerability_findings"])
+	}
+	if !strings.Contains(row["vulnerability_findings"], "GHSA-unevaluable:github.com/acme/lib:medium:medium:60.0:reachable:version_status=unevaluable:fixed=1.2.3:source=osv") {
+		t.Fatalf("expected unevaluable version status in vulnerability CSV output, got %q", row["vulnerability_findings"])
+	}
+}
+
+type failCSVRowWriter struct {
+	call   int
+	failOn int
+}
+
+func (f *failCSVRowWriter) Write(_ []string) error {
+	f.call++
+	if f.call == f.failOn {
+		return errors.New("csv write failed")
+	}
+	return nil
+}
+
+func TestWriteCSVRowsPropagatesHeaderAndRowErrors(t *testing.T) {
+	reportData := Report{
+		Dependencies: []DependencyReport{{Language: "go", Name: "alpha"}},
+	}
+
+	if err := writeCSVRows((&failCSVRowWriter{failOn: 1}).Write, reportData); err == nil || !strings.Contains(err.Error(), "csv write failed") {
+		t.Fatalf("expected header write error, got %v", err)
+	}
+	if err := writeCSVRows((&failCSVRowWriter{failOn: 2}).Write, reportData); err == nil || !strings.Contains(err.Error(), "csv write failed") {
+		t.Fatalf("expected row write error, got %v", err)
+	}
+}
+
+func TestFormatCSVOmitsExceptionSuppressedVulnerabilities(t *testing.T) {
+	reportData := Report{Dependencies: []DependencyReport{{
+		Language: "go",
+		Name:     "lib",
+		Vulnerabilities: []VulnerabilityFinding{
+			{
+				AdvisoryID: "GHSA-suppressed", Priority: VulnerabilityPriorityCritical, Reachable: true,
+				Decision: &VulnerabilityExceptionDecision{Status: "accepted-risk"},
+			},
+			{AdvisoryID: "GHSA-visible", Priority: VulnerabilityPriorityLow},
+		},
+	}}}
+
+	output, err := NewFormatter().Format(reportData, FormatCSV)
+	if err != nil {
+		t.Fatalf("format csv with vulnerability exception: %v", err)
+	}
+	rows := readCSVRows(t, output)
+	row := csvRowMap(rows[0], rows[1])
+	if strings.Contains(row["vulnerability_findings"], "GHSA-suppressed") || !strings.Contains(row["vulnerability_findings"], "GHSA-visible") {
+		t.Fatalf("expected only active findings in CSV, got %q", row["vulnerability_findings"])
+	}
+	assertCSVRowHasValues(t, row, map[string]string{
+		"vulnerability_highest_priority": "low",
+		"vulnerability_reachable_count":  "0",
+	})
 }
 
 func TestFormatCSVEmptyReport(t *testing.T) {

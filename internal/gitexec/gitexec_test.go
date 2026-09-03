@@ -13,6 +13,15 @@ const versionArg = "--version"
 const attackerGlobalConfigEnvEntry = "GIT_CONFIG_GLOBAL=/tmp/attacker-global"
 const keepMeEnvEntry = "KEEP_ME=1"
 
+func TestSafeConfigArgsForcesNonExecutableGitConfig(t *testing.T) {
+	args := SafeConfigArgs()
+	for _, expected := range []string{"core.fsmonitor=false", "diff.external=", "maintenance.auto=false"} {
+		if !containsArgPair(args, "-c", expected) {
+			t.Fatalf("expected safe config arg %q in %#v", expected, args)
+		}
+	}
+}
+
 func TestResolveBinaryPath(t *testing.T) {
 	path, err := ResolveBinaryPath()
 	if err != nil {
@@ -24,29 +33,25 @@ func TestResolveBinaryPath(t *testing.T) {
 }
 
 func TestResolveBinaryPathBranches(t *testing.T) {
-	t.Run("prefers primary", func(t *testing.T) {
-		path, err := resolveBinaryPath("primary", "fallback", func(path string) bool {
-			return path == "primary"
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{name: "prefers primary", want: "primary"},
+		{name: "falls back", want: "fallback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, err := resolveBinaryPath("primary", "fallback", func(path string) bool {
+				return path == tc.want
+			})
+			if err != nil {
+				t.Fatalf("resolve %s: %v", tc.want, err)
+			}
+			if path != tc.want {
+				t.Fatalf("expected %s path, got %q", tc.want, path)
+			}
 		})
-		if err != nil {
-			t.Fatalf("resolve primary: %v", err)
-		}
-		if path != "primary" {
-			t.Fatalf("expected primary path, got %q", path)
-		}
-	})
-
-	t.Run("falls back", func(t *testing.T) {
-		path, err := resolveBinaryPath("primary", "fallback", func(path string) bool {
-			return path == "fallback"
-		})
-		if err != nil {
-			t.Fatalf("resolve fallback: %v", err)
-		}
-		if path != "fallback" {
-			t.Fatalf("expected fallback path, got %q", path)
-		}
-	})
+	}
 
 	t.Run("returns error when unavailable", func(t *testing.T) {
 		if _, err := resolveBinaryPath("primary", "fallback", func(string) bool { return false }); err == nil {
@@ -104,12 +109,13 @@ func TestSanitizedEnv(t *testing.T) {
 }
 
 func TestSanitizedEnvEntriesPreservesMalformedEntries(t *testing.T) {
-	env := sanitizedEnvEntries([]string{
+	input := []string{
 		"BROKEN",
 		keepMeEnvEntry,
 		"PATH=/tmp/custom-bin",
 		attackerGlobalConfigEnvEntry,
-	})
+	}
+	env := sanitizedEnvEntries(input)
 
 	if !containsEnv(env, "BROKEN") {
 		t.Fatalf("expected malformed env entry to be preserved, got %#v", env)
@@ -163,6 +169,47 @@ func TestExecutableAvailable(t *testing.T) {
 	}
 }
 
+func TestSanitizedEnvPreventsDetachedGitMaintenanceOnCommit(t *testing.T) {
+	gitPath, err := ResolveBinaryPath()
+	if err != nil {
+		t.Skip("git binary not available")
+	}
+
+	repo := t.TempDir()
+	tracePath := filepath.Join(t.TempDir(), "trace2.json")
+	run := func(args ...string) {
+		t.Helper()
+
+		command, err := CommandContext(context.Background(), gitPath, append([]string{"-C", repo}, args...)...)
+		if err != nil {
+			t.Fatalf("construct git %s: %v", strings.Join(args, " "), err)
+		}
+		command.Env = append(SanitizedEnv(), "GIT_TRACE2_EVENT="+tracePath)
+		output, err := command.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, string(output))
+		}
+	}
+
+	run("init")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test User")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatalf("write tracked file: %v", err)
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+
+	trace, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatalf("read trace2 output: %v", err)
+	}
+	traceText := string(trace)
+	if strings.Contains(traceText, `"hierarchy":"commit/maintenance"`) {
+		t.Fatalf("expected sanitized env to suppress detached git maintenance, trace=%s", traceText)
+	}
+}
+
 func containsEnv(env []string, expected string) bool {
 	for _, entry := range env {
 		if entry == expected {
@@ -195,4 +242,13 @@ func testKnownGitPaths(t *testing.T, build func(string) (*exec.Cmd, error)) {
 			}
 		})
 	}
+}
+
+func containsArgPair(args []string, key, value string) bool {
+	for index := 0; index+1 < len(args); index++ {
+		if args[index] == key && args[index+1] == value {
+			return true
+		}
+	}
+	return false
 }

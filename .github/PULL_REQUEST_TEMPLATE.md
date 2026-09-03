@@ -1,4 +1,4 @@
-<!-- PR title must use Conventional Commits, for example `fix(scope): concise summary`. Squash merges publish that title to `main`, so do not rewrite it into a non-conventional subject. -->
+<!-- PR title must use Conventional Commits, for example `fix(scope): concise summary`. Use `preview(scope): summary` for default-off feature work and `feat(flags): graduate ...` only when graduating it. Squash merges publish that title to `main`, so do not rewrite it into a non-conventional subject. -->
 
 ## Summary
 
@@ -21,6 +21,8 @@ act pull_request -W .github/workflows/ci.yml --job verify
 Additional manual validation:
 
 - 
+
+<!-- For fix(...) PRs, add one or more exact lines like `Regression-Test: ./package::TestName`. If no deterministic regression proof is possible, add exactly one line `Regression-Test-Exemption: <reason>` and ask a maintainer to apply the `regression-exempt` label; both the non-empty reason and maintainer-controlled label are required. -->
 
 ## Risk and compatibility
 

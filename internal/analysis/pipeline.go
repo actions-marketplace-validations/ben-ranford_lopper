@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/ben-ranford/lopper/internal/lang/shared"
 	"github.com/ben-ranford/lopper/internal/language"
 	"github.com/ben-ranford/lopper/internal/report"
 	"github.com/ben-ranford/lopper/internal/runtime"
@@ -41,7 +42,13 @@ func (s *Service) newAnalysisPipeline(ctx context.Context, req Request) (*analys
 	}
 
 	req.ScopeMode = normalizeScopeMode(req.ScopeMode)
-	analysisRepoPath, scopeWarnings, cleanupFn, err := applyPathScope(repoPath, req.IncludePatterns, req.ExcludePatterns)
+	req.Cache = normalizeCacheOptionsForRepository(req.Cache, repoPath)
+	cacheOptions := resolveCacheOptions(req.Cache, repoPath)
+	cacheRoot := ""
+	if cacheOptions.Enabled {
+		cacheRoot = cacheOptions.Path
+	}
+	analysisRepoPath, scopeWarnings, cleanupFn, err := applyPathScopeWithContext(ctx, repoPath, req.IncludePatterns, req.ExcludePatterns, cacheRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -59,7 +66,7 @@ func (s *Service) newAnalysisPipeline(ctx context.Context, req Request) (*analys
 		scopeWarnings:    scopeWarnings,
 		cleanupFn:        cleanupFn,
 		candidates:       candidates,
-		cache:            newAnalysisCache(req, analysisRepoPath),
+		cache:            newAnalysisCache(req, repoPath, analysisRepoPath),
 	}, nil
 }
 
@@ -70,7 +77,7 @@ func (p *analysisPipeline) cleanup() {
 }
 
 func (p *analysisPipeline) execute(ctx context.Context) error {
-	reports, warnings, analyzedRoots, err := p.service.runCandidates(ctx, p.request, p.analysisRepoPath, p.candidates, p.cache)
+	reports, warnings, analyzedRoots, err := p.service.runCandidates(ctx, p.request, p.analysisRepoPath, p.candidates, p.cache, p.repoPath)
 	if err != nil {
 		return err
 	}
@@ -92,13 +99,13 @@ func (p *analysisPipeline) finalReport() (report.Report, error) {
 	}
 	if len(p.reports) == 0 {
 		reportData.Warnings = append(reportData.Warnings, "no language adapter produced results")
-		return finalizeReport(p.request, p.repoPath, p.remappedAnalyzedRoots(), reportData)
+		return finalizeReport(p.request, p.repoPath, p.analysisRepoPath, p.remappedAnalyzedRoots(), reportData)
 	}
 
 	merged := mergeReports(p.repoPath, p.reports)
 	merged.Warnings = append(merged.Warnings, reportData.Warnings...)
 	merged.Cache = reportData.Cache
-	return finalizeReport(p.request, p.repoPath, p.remappedAnalyzedRoots(), merged)
+	return finalizeReport(p.request, p.repoPath, p.analysisRepoPath, p.remappedAnalyzedRoots(), merged)
 }
 
 func (p *analysisPipeline) collectWarnings() []string {
@@ -121,7 +128,7 @@ func (p *analysisPipeline) remappedAnalyzedRoots() []string {
 	return remapAnalyzedRoots(p.analyzedRoots, p.analysisRepoPath, p.repoPath)
 }
 
-func finalizeReport(req Request, repoPath string, analyzedRoots []string, reportData report.Report) (report.Report, error) {
+func finalizeReport(req Request, repoPath string, identityRepoPath string, analyzedRoots []string, reportData report.Report) (report.Report, error) {
 	var err error
 	pythonRuntimeTraceEnabled := req.Features.Enabled(pythonRuntimeTraceFeature) ||
 		(req.PythonRuntimeTraceCaptured && req.Features.Enabled(pythonRuntimeCaptureFeature))
@@ -132,6 +139,9 @@ func finalizeReport(req Request, repoPath string, analyzedRoots []string, report
 
 	lowConfidenceThreshold := float64(resolveLowConfidenceWarningThreshold(req.LowConfidenceWarningPercent))
 	annotateDerivedDependencyMetrics(reportData.Dependencies)
+	if identityPreviewEnabled(req) {
+		annotateDependencyIdentities(identityRepoPath, &reportData)
+	}
 	report.AnnotateReachabilityConfidence(&reportData)
 	report.AnnotateFindingConfidence(reportData.Dependencies)
 	report.FilterFindingsByConfidence(reportData.Dependencies, lowConfidenceThreshold)
@@ -177,11 +187,18 @@ func normalizeScopeMode(mode string) string {
 }
 
 func scopedCandidateRoots(scopeMode string, roots []string, repoPath string) ([]string, []string) {
-	switch normalizeScopeMode(scopeMode) {
+	return scopedCandidateRootsForRequest(Request{ScopeMode: scopeMode}, roots, repoPath)
+}
+
+func scopedCandidateRootsForRequest(req Request, roots []string, repoPath string) ([]string, []string) {
+	switch normalizeScopeMode(req.ScopeMode) {
 	case ScopeModeRepo:
 		return []string{repoPath}, nil
 	case ScopeModeChangedPackages:
 		baseRoots := candidateRoots(roots, repoPath)
+		if req.ChangedFilesExplicit {
+			return changedRoots(baseRoots, repoPath, req.ChangedFiles), nil
+		}
 		changedFiles, err := workspace.ChangedFiles(repoPath)
 		if err != nil {
 			return baseRoots, []string{"unable to resolve changed packages; falling back to package scope: " + err.Error()}
@@ -296,10 +313,15 @@ func uniqueSorted(values []string) []string {
 }
 
 func normalizeCandidateRoot(repoPath, root string) string {
-	if filepath.IsAbs(root) {
-		return root
+	normalized := root
+	if !filepath.IsAbs(normalized) {
+		normalized = filepath.Join(repoPath, normalized)
 	}
-	return filepath.Join(repoPath, root)
+	normalized = filepath.Clean(normalized)
+	if !shared.IsPathWithin(repoPath, normalized) {
+		return ""
+	}
+	return normalized
 }
 
 func remapAnalyzedRoots(roots []string, fromRepoPath, toRepoPath string) []string {

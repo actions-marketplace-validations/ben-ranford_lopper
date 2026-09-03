@@ -1,4 +1,4 @@
-.PHONY: format fmt format-check gostyle lint actionlint shellcheck mod-check feature-flag feature-flag-graduate feature-flag-check dup-check suppression-check security vuln-check test cyclonedx-schema-check test-leaks test-race bench-mem bench-delta bench-gate cov build manpage ci smoke demos demos-check mem-profiles release clean toolchain-check toolchain-install toolchain-install-macos toolchain-install-linux print-gosec-version tools-install setup hooks-install hooks-uninstall sync-version vscode-extension-install vscode-extension-compile vscode-extension-test vscode-extension-package
+.PHONY: format fmt format-check gostyle lint actionlint shellcheck mod-check feature-flag feature-flag-graduate feature-flag-check dup-check suppression-check github-actions-pinning github-actions-runners automation-examples release-automation-check managed-output-check automation-integrity security vuln-check test test-lockfiledrift-head vscode-release-notes-check cyclonedx-schema-check test-leaks test-leaks-lockfiledrift-head test-race test-race-lockfiledrift-head bench-mem bench-delta bench-gate cov cov-lockfiledrift-head benchdelta-cov build manpage ci smoke demos demos-check mem-profiles release clean toolchain-check toolchain-install toolchain-install-macos toolchain-install-linux print-gosec-version tools-install setup hooks-install hooks-uninstall sync-version vscode-extension-install vscode-extension-compile vscode-extension-test vscode-extension-package
 
 BINARY_NAME ?= lopper
 CMD_PATH ?= ./cmd/lopper
@@ -13,17 +13,23 @@ BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 BUILD_CHANNEL ?= dev
 RELEASE_BUILD_CHANNEL ?= release
 COVERAGE_FILE ?= .artifacts/coverage.out
+COVERAGE_DEFAULT_FILE ?= .artifacts/coverage-default.out
+COVERAGE_LOCKFILEDRIFT_HEAD_FILE ?= .artifacts/coverage-lockfiledrift-head.out
 COVERAGE_MIN ?= 98
 COVERAGE_PACKAGE_MIN ?= $(COVERAGE_MIN)
+LOCKFILEDRIFT_HEAD_TAG ?= lockfiledrift_head
+LOCKFILEDRIFT_HEAD_PACKAGE ?= ./internal/app
 GO ?= go
-GO_TOOLCHAIN ?= go1.26.5
+GO_BIN ?=
+GO_TOOLCHAIN ?= go1.27.1
 GO_CMD := GOTOOLCHAIN=$(GO_TOOLCHAIN) $(GO)
 MANPAGE_OUT ?= docs/man/lopper.1
-GOLANGCI_LINT_VERSION ?= v2.9.0
-GOSTYLE_VERSION ?= v0.25.3
-GOSEC_VERSION ?= v2.22.11
+GOLANGCI_LINT_VERSION ?= v2.13.1
+GOSTYLE_VERSION ?= v0.26.1-0.20260607232238-6ca19a9c9020
+GOSEC_VERSION ?= v2.28.0
+GOSEC_EXCLUDE_RULES ?= internal/gitexec/gitexec\\.go:G204;tools/regressionproof/main\\.go:G204
 ACTIONLINT_VERSION ?= v1.7.12
-GOVULNCHECK_VERSION ?= v1.1.4
+GOVULNCHECK_VERSION ?= v1.7.1-0.20260819171436-ff4f1c5e865b
 DUPL_VERSION ?= f008fcf5e62793d38bda510ee37aab8b0c68e76c
 DUPLICATION_MAX ?= 3
 DUPLICATION_TOKEN_THRESHOLD ?= 55
@@ -147,23 +153,75 @@ dup-check:
 suppression-check:
 	SUPPRESSION_BASE="$(SUPPRESSION_BASE)" ./scripts/check-inline-suppressions.sh
 
+github-actions-pinning:
+	@./scripts/check-github-actions-pinning.sh
+
+github-actions-runners:
+	@ruby scripts/check-github-actions-runners.rb
+
+automation-examples:
+	@./scripts/check-automation-examples.sh
+
+release-automation-check:
+	@./scripts/check-release-automation.sh
+
+managed-output-check:
+	@./scripts/check-managed-output.sh
+
+automation-integrity:
+	@./scripts/check-automation-integrity.sh
+
 security:
-	$(GO_CMD) run github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION) ./...
+	$(GO_CMD) run github.com/securego/gosec/v2/cmd/gosec@$(GOSEC_VERSION) -exclude-rules "$(GOSEC_EXCLUDE_RULES)" ./...
 
 vuln-check:
 	$(GO_CMD) run golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION) ./...
 
 test:
-	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) ./...
+	@pkgs=$$(GOFLAGS=-buildvcs=false $(GO_CMD) list ./... | grep -Ev '/internal/app$$'); \
+		$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) $$pkgs
+	@$(MAKE) test-lockfiledrift-head
+	@python3 -m unittest scripts/vscode_release_notes_test.py
+	@$(MAKE) vscode-release-notes-check
+
+vscode-release-notes-check:
+	@python3 scripts/vscode_release_notes.py --check
+
+test-lockfiledrift-head:
+	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)
+
+.PHONY: fuzz-corpus-check
+fuzz-corpus-check:
+	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) ./scripts -run '^(TestParserFuzzCorpusContract|TestParserFuzzWorkflowContract)$$'
+
+ci: fuzz-corpus-check
+
+.PHONY: runtime-pycache-check
+runtime-pycache-check:
+	@if [ -d scripts/runtime/__pycache__ ]; then \
+		echo "runtime Python bytecode artifacts must not be left in scripts/runtime"; \
+		find scripts/runtime/__pycache__ -type f -print; \
+		exit 1; \
+	fi
 
 cyclonedx-schema-check:
 	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) ./internal/report -run '^TestCycloneDXSchema'
 
 test-leaks:
-	GOLEAK=1 $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) ./...
+	@pkgs=$$(GOFLAGS=-buildvcs=false $(GO_CMD) list ./... | grep -Ev '/internal/app$$'); \
+		GOLEAK=1 $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) $$pkgs
+	@$(MAKE) test-leaks-lockfiledrift-head
+
+test-leaks-lockfiledrift-head:
+	GOLEAK=1 $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)
 
 test-race:
-	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -race ./...
+	@pkgs=$$(GOFLAGS=-buildvcs=false $(GO_CMD) list ./... | grep -Ev '/internal/app$$'); \
+		$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -race $$pkgs
+	@$(MAKE) test-race-lockfiledrift-head
+
+test-race-lockfiledrift-head:
+	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -race -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)
 
 bench-mem:
 	@mkdir -p $$(dirname "$(BENCH_OUTPUT)"); \
@@ -179,69 +237,39 @@ bench-mem:
 bench-delta:
 	$(GO_CMD) run ./tools/benchdelta -base "$(BENCH_BASE_OUTPUT)" -head "$(BENCH_HEAD_OUTPUT)" -max-bytes-pct "$(MEMORY_BENCH_MAX_BYTES_PCT)" -max-allocs-pct "$(MEMORY_BENCH_MAX_ALLOCS_PCT)" -summary-out "$(MEMORY_BENCH_SUMMARY)"
 
+export MEMORY_BENCH_BASE GO GO_BIN GO_TOOLCHAIN BENCH_COUNT BENCH_TIME MEMORY_BENCH_PACKAGES MEMORY_BENCH_MAX_BYTES_PCT MEMORY_BENCH_MAX_ALLOCS_PCT BENCH_BASE_OUTPUT BENCH_HEAD_OUTPUT MEMORY_BENCH_SUMMARY MEMORY_BENCH_STATUS MEMORY_BENCH_ENFORCE GO_TEST_LDFLAGS
 bench-gate:
-	@set -eu; \
-	requested_base_ref="$(MEMORY_BENCH_BASE)"; \
-	base_ref="$$requested_base_ref"; \
-	used_fallback=0; \
-	if ! git rev-parse --verify -q "$$base_ref^{commit}" >/dev/null; then \
-		echo "Warning: memory benchmark base ref '$$base_ref' not found; falling back to 'HEAD~1'."; \
-		base_ref="HEAD~1"; \
-		used_fallback=1; \
-	fi; \
-	mkdir -p $$(dirname "$(BENCH_BASE_OUTPUT)"); \
-	if ! git rev-parse --verify -q "$$base_ref^{commit}" >/dev/null; then \
-		echo "No valid memory benchmark base ref found; skipping memory benchmark gate."; \
-		printf "## Memory Benchmarks\n\nNo valid base ref found; skipping memory benchmark gate.\n" > "$(MEMORY_BENCH_SUMMARY)"; \
-		printf "0\n" > "$(MEMORY_BENCH_STATUS)"; \
-		exit 0; \
-	fi; \
-	if ! base_commit=$$(git merge-base "$$base_ref" HEAD 2>/dev/null); then \
-		echo "Base ref '$$base_ref' is not related to HEAD; skipping memory benchmark gate."; \
-		printf "## Memory Benchmarks\n\nBase ref '%s' is not related to HEAD; skipping memory benchmark gate.\n" "$$base_ref" > "$(MEMORY_BENCH_SUMMARY)"; \
-		printf "0\n" > "$(MEMORY_BENCH_STATUS)"; \
-		exit 0; \
-	fi; \
-	bench_dir=$$(mktemp -d); \
-	base_tree="$$bench_dir/base"; \
-	base_output_tmp=$$(mktemp); \
-	head_output_tmp=$$(mktemp); \
-	cleanup() { (unset GIT_INDEX_FILE; git worktree remove --force "$$base_tree" >/dev/null 2>&1 || true); rm -rf "$$bench_dir"; rm -f "$$base_output_tmp" "$$head_output_tmp"; }; \
-	trap cleanup EXIT INT TERM; \
-	if [ "$$used_fallback" -eq 1 ]; then \
-		echo "Running memory benchmark delta against fallback base $$base_ref (requested $$requested_base_ref)."; \
+	@if [ -x ./scripts/bench-gate-pr-base.sh ]; then \
+		./scripts/bench-gate-pr-base.sh ./scripts/bench-gate.sh; \
 	else \
-		echo "Running memory benchmark delta against $$base_ref."; \
-	fi; \
-	(unset GIT_INDEX_FILE; git worktree add --detach "$$base_tree" "$$base_commit" >/dev/null); \
-	if ! (cd "$$base_tree" && GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -run '^$$' -bench . -benchmem -count=$(BENCH_COUNT) -benchtime=$(BENCH_TIME) $(MEMORY_BENCH_PACKAGES)) > "$$base_output_tmp" 2>&1; then \
-		cat "$$base_output_tmp"; \
-		exit 1; \
-	fi; \
-	cat "$$base_output_tmp"; \
-	cp "$$base_output_tmp" "$(BENCH_BASE_OUTPUT)"; \
-	if ! GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -run '^$$' -bench . -benchmem -count=$(BENCH_COUNT) -benchtime=$(BENCH_TIME) $(MEMORY_BENCH_PACKAGES) > "$$head_output_tmp" 2>&1; then \
-		cat "$$head_output_tmp"; \
-		exit 1; \
-	fi; \
-	cat "$$head_output_tmp"; \
-	cp "$$head_output_tmp" "$(BENCH_HEAD_OUTPUT)"; \
-	set +e; \
-	$(GO_CMD) run ./tools/benchdelta -base "$(BENCH_BASE_OUTPUT)" -head "$(BENCH_HEAD_OUTPUT)" -max-bytes-pct "$(MEMORY_BENCH_MAX_BYTES_PCT)" -max-allocs-pct "$(MEMORY_BENCH_MAX_ALLOCS_PCT)" -summary-out "$(MEMORY_BENCH_SUMMARY)"; \
-	status=$$?; \
-	set -e; \
-	printf "%s\n" "$$status" > "$(MEMORY_BENCH_STATUS)"; \
-	if [ "$(MEMORY_BENCH_ENFORCE)" = "0" ]; then \
-		if [ "$$status" -eq 1 ]; then \
-			exit 0; \
-		fi; \
-	fi; \
-	exit "$$status"
+		./scripts/bench-gate.sh; \
+	fi
+
+.PHONY: benchdelta-cov
+benchdelta-cov:
+	@mkdir -p .artifacts
+	@GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) ./tools/benchdelta -covermode=atomic -coverprofile=".artifacts/benchdelta-coverage.out"
+	@GOFLAGS=-buildvcs=false $(GO_CMD) run ./tools/coveragegate \
+		-coverprofile=".artifacts/benchdelta-coverage.out" \
+		-min=97.0 \
+		-package-min=97.0 \
+		-total-out=".artifacts/benchdelta-coverage-total.txt" \
+		-packages-out=".artifacts/benchdelta-coverage-packages.txt" \
+		-package-failures-out=".artifacts/benchdelta-coverage-package-failures.txt"
+
+ci: benchdelta-cov
 
 cov:
+	@mkdir -p $$(dirname "$(COVERAGE_DEFAULT_FILE)")
+	@pkgs=$$(GOFLAGS=-buildvcs=false $(GO_CMD) list ./... | grep -Ev '/internal/app$$|/internal/testutil$$|/internal/testsupport$$|/tools/benchdelta$$'); \
+		GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) $$pkgs -covermode=atomic -coverprofile="$(COVERAGE_DEFAULT_FILE)"
+	@$(MAKE) cov-lockfiledrift-head
 	@mkdir -p $$(dirname "$(COVERAGE_FILE)")
-	@pkgs=$$(GOFLAGS=-buildvcs=false $(GO_CMD) list ./... | grep -Ev '/internal/testutil$$|/internal/testsupport$$|/tools/benchdelta$$'); \
-		GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) $$pkgs -covermode=atomic -coverprofile="$(COVERAGE_FILE)"
+	@{ \
+		awk 'NR==1 || FNR>1 { print }' "$(COVERAGE_DEFAULT_FILE)"; \
+		awk 'FNR>1 { print }' "$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)"; \
+	} > "$(COVERAGE_FILE)"
+	@mkdir -p .artifacts
 	@GOFLAGS=-buildvcs=false $(GO_CMD) run ./tools/coveragegate \
 		-coverprofile="$(COVERAGE_FILE)" \
 		-min="$(COVERAGE_MIN)" \
@@ -250,6 +278,10 @@ cov:
 		-packages-out=".artifacts/coverage-packages.txt" \
 		-package-failures-out=".artifacts/coverage-package-failures.txt"
 
+cov-lockfiledrift-head:
+	@mkdir -p $$(dirname "$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)")
+	GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE) -covermode=atomic -coverprofile="$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)"
+
 build:
 	mkdir -p $(BIN_DIR)
 	GOFLAGS=-buildvcs=false $(GO_CMD) build -ldflags "$(BUILD_GO_LDFLAGS)" -o $(BIN_DIR)/$(BINARY_NAME) $(CMD_PATH)
@@ -257,7 +289,7 @@ build:
 manpage:
 	./scripts/generate-manpage.sh $(MANPAGE_OUT)
 
-ci: format-check mod-check feature-flag-check lint actionlint shellcheck dup-check suppression-check security vuln-check test test-leaks test-race bench-gate build cov
+ci: automation-integrity format-check mod-check feature-flag-check lint actionlint shellcheck dup-check suppression-check security vuln-check test test-leaks test-race bench-gate build cov runtime-pycache-check
 
 smoke: mod-check test-race build
 
@@ -297,6 +329,15 @@ toolchain-check:
 	fi
 	@command -v $(ZIG) >/dev/null 2>&1 || (echo "zig not found in PATH (required for cross-CGO builds)"; exit 1)
 	@command -v shellcheck >/dev/null 2>&1 || (echo "shellcheck not found in PATH (required for shell script CI checks)"; exit 1)
+	@command -v ruby >/dev/null 2>&1 || (echo "ruby not found in PATH (required for automation integrity YAML/JSON checks)"; exit 1)
+	@command -v node >/dev/null 2>&1 || (echo "node not found in PATH (required for automation integrity JavaScript syntax checks)"; exit 1)
+	@node_major="$$(node -e 'console.log(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"; \
+	if [ "$$node_major" -lt 20 ]; then \
+		echo "Node.js 20.x or newer is required (found major version $$node_major)."; \
+		echo "Install/update Node from https://nodejs.org/ or use NodeSource (see .github/workflows/ci.yml)."; \
+		exit 1; \
+	fi
+	@command -v python3 >/dev/null 2>&1 || (echo "python3 not found in PATH (required for Python-based CI checks)"; exit 1)
 
 toolchain-install:
 	@uname_s="$$(uname -s)"; \
@@ -308,19 +349,19 @@ toolchain-install:
 
 toolchain-install-macos:
 	@command -v brew >/dev/null 2>&1 || (echo "homebrew not found"; exit 1)
-	brew install go zig shellcheck
+	brew install go zig shellcheck ruby node python
 
 toolchain-install-linux:
 	@if command -v apt-get >/dev/null 2>&1; then \
 		if [ "$$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi; \
 		$$SUDO apt-get update; \
-		$$SUDO apt-get install -y golang-go zig shellcheck; \
+		$$SUDO apt-get install -y golang-go zig shellcheck ruby nodejs python3; \
 	elif command -v dnf >/dev/null 2>&1; then \
 		if [ "$$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi; \
-		$$SUDO dnf install -y golang zig ShellCheck; \
+		$$SUDO dnf install -y golang zig ShellCheck ruby nodejs python3; \
 	elif command -v pacman >/dev/null 2>&1; then \
 		if [ "$$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi; \
-		$$SUDO pacman -Syu --noconfirm --needed go zig shellcheck; \
+		$$SUDO pacman -Syu --noconfirm --needed go zig shellcheck ruby nodejs python; \
 	else \
 		echo "No supported package manager found (need apt-get, dnf, or pacman)"; \
 		exit 1; \

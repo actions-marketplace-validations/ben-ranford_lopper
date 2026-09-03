@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -32,10 +33,11 @@ func TestScopeWalkerGuardBranches(t *testing.T) {
 	gitEntry := mustScopeDirEntry(t, repo, ".git")
 
 	walker := &scopeWalker{repoPath: repo, scopedRoot: t.TempDir(), stats: newScopeStats(nil, nil)}
-	if walker.walk("", nil, errors.New("walk failed")) == nil {
+	walk := walker.walk
+	if walk("", nil, errors.New("walk failed")) == nil {
 		t.Fatalf("expected walkErr to be returned")
 	}
-	if err := walker.walk(gitDir, gitEntry, nil); !errors.Is(err, filepath.SkipDir) {
+	if err := walk(gitDir, gitEntry, nil); !errors.Is(err, filepath.SkipDir) {
 		t.Fatalf("expected .git to return SkipDir, got %v", err)
 	}
 }
@@ -89,8 +91,7 @@ func TestScopePatternCompileAndTempWorkspaceFailures(t *testing.T) {
 func TestScopeCopyFileAndRelativePathGuards(t *testing.T) {
 	repo := t.TempDir()
 	sourcePath := filepath.Join(repo, "src", "keep.js")
-	writeScopeFile(t, sourcePath, "export const keep = true\n")
-
+	writeFile(t, sourcePath, "export const keep = true\n")
 	if copyFile(repo, t.TempDir(), "..") == nil {
 		t.Fatalf("expected unsafe relative path to fail")
 	}
@@ -101,6 +102,25 @@ func TestScopeCopyFileAndRelativePathGuards(t *testing.T) {
 	}
 	if copyFile(repo, blockedRoot, filepath.Join("src", "keep.js")) == nil {
 		t.Fatalf("expected blocked scoped root to fail copy")
+	}
+
+	if err := copyFileWithContext(t.Context(), repo, t.TempDir(), filepath.Join("src", "keep.js"), 1); err == nil {
+		t.Fatalf("expected source size guard to reject copy above expected size")
+	}
+}
+
+func TestScopeContextReaderPassesThroughSourceReads(t *testing.T) {
+	reader := scopeContextReader{
+		check:  func() error { return nil },
+		source: strings.NewReader("ok"),
+	}
+	buf := make([]byte, 2)
+	n, err := reader.Read(buf)
+	if err != nil {
+		t.Fatalf("expected source read success, got %v", err)
+	}
+	if n != 2 || string(buf) != "ok" {
+		t.Fatalf("expected source bytes to pass through, n=%d buf=%q", n, buf)
 	}
 }
 

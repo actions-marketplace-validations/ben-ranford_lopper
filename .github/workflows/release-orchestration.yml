@@ -21,8 +21,6 @@ on:
         type: string
 
 jobs:
-  # Release promotion assumes the selected source commit has already passed
-  # the checks required to merge into main.
   build-linux-windows:
     runs-on: ubuntu-latest
     permissions:
@@ -31,6 +29,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          persist-credentials: false
           ref: ${{ inputs.source_sha || github.sha }}
 
       - name: Compute build metadata
@@ -65,6 +64,15 @@ jobs:
           make tools-install
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
+      - name: Reset Linux/Windows artifact staging
+        env:
+          PATH: /usr/bin:/bin
+        shell: /usr/bin/env -u BASH_ENV -u ENV -u PROMPT_COMMAND -u PS4 -u SHELLOPTS -u BASHOPTS /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          set -euo pipefail
+          rm -rf -- dist
+          mkdir dist
+
       - name: Build Linux/Windows release artifacts
         env:
           TAG: ${{ inputs.tag }}
@@ -79,13 +87,49 @@ jobs:
             RELEASE_BUILD_CHANNEL="$BUILD_CHANNEL" \
             PLATFORMS="linux/amd64 linux/arm64 windows/amd64 windows/arm64"
 
+      - name: Validate Linux/Windows release artifacts
+        env:
+          PATH: /usr/bin:/bin
+          RELEASE_TAG: ${{ inputs.tag }}
+        shell: /usr/bin/env -u BASH_ENV -u ENV -u PROMPT_COMMAND -u PS4 -u SHELLOPTS -u BASHOPTS /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          set -euo pipefail
+          expected=(
+            "dist/lopper_${RELEASE_TAG}_linux_amd64.tar.gz"
+            "dist/lopper_${RELEASE_TAG}_linux_arm64.tar.gz"
+            "dist/lopper_${RELEASE_TAG}_windows_amd64.zip"
+            "dist/lopper_${RELEASE_TAG}_windows_arm64.zip"
+          )
+          if find -P dist -mindepth 1 -maxdepth 1 ! -type f -print -quit | grep -q .; then
+            echo "Linux/Windows artifact staging contains a non-regular entry" >&2
+            exit 1
+          fi
+          file_count="$(find -P dist -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d '[:space:]')"
+          if [ "${file_count}" -ne "${#expected[@]}" ]; then
+            echo "Linux/Windows artifact staging contains an unexpected file count" >&2
+            exit 1
+          fi
+          for artifact in "${expected[@]}"; do
+            if [ ! -f "${artifact}" ] || [ -L "${artifact}" ]; then
+              echo "Expected Linux/Windows artifact ${artifact} is missing or not a regular file" >&2
+              exit 1
+            fi
+            if [ ! -s "${artifact}" ]; then
+              echo "Expected Linux/Windows artifact ${artifact} is empty" >&2
+              exit 1
+            fi
+          done
+
       - name: Upload Linux/Windows artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: ${{ inputs.artifact_prefix }}-linux-windows
           path: |
-            dist/*.tar.gz
-            dist/*.zip
+            dist/lopper_${{ inputs.tag }}_linux_amd64.tar.gz
+            dist/lopper_${{ inputs.tag }}_linux_arm64.tar.gz
+            dist/lopper_${{ inputs.tag }}_windows_amd64.zip
+            dist/lopper_${{ inputs.tag }}_windows_arm64.zip
+          if-no-files-found: error
 
   build-darwin:
     runs-on: macos-26
@@ -95,6 +139,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          persist-credentials: false
           ref: ${{ inputs.source_sha || github.sha }}
 
       - name: Compute build metadata
@@ -132,6 +177,15 @@ jobs:
           make tools-install
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
+      - name: Reset Darwin arm64 artifact staging
+        env:
+          PATH: /usr/bin:/bin
+        shell: /usr/bin/env -u BASH_ENV -u ENV -u PROMPT_COMMAND -u PS4 -u SHELLOPTS -u BASHOPTS /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          set -euo pipefail
+          rm -rf -- dist
+          mkdir dist
+
       - name: Build Darwin release artifact
         env:
           TAG: ${{ inputs.tag }}
@@ -147,177 +201,747 @@ jobs:
             RELEASE_BUILD_CHANNEL="$BUILD_CHANNEL" \
             PLATFORMS="darwin/${host_goarch}"
 
+      - name: Validate Darwin arm64 release artifact
+        env:
+          PATH: /usr/bin:/bin
+          RELEASE_TAG: ${{ inputs.tag }}
+        shell: /usr/bin/env -u BASH_ENV -u ENV -u PROMPT_COMMAND -u PS4 -u SHELLOPTS -u BASHOPTS /bin/bash --noprofile --norc -euo pipefail {0}
+        run: |
+          set -euo pipefail
+          expected=("dist/lopper_${RELEASE_TAG}_darwin_arm64.tar.gz")
+          if find -P dist -mindepth 1 -maxdepth 1 ! -type f -print -quit | grep -q .; then
+            echo "Darwin arm64 artifact staging contains a non-regular entry" >&2
+            exit 1
+          fi
+          file_count="$(find -P dist -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d '[:space:]')"
+          if [ "${file_count}" -ne "${#expected[@]}" ]; then
+            echo "Darwin arm64 artifact staging contains an unexpected file count" >&2
+            exit 1
+          fi
+          for artifact in "${expected[@]}"; do
+            if [ ! -f "${artifact}" ] || [ -L "${artifact}" ]; then
+              echo "Expected Darwin arm64 artifact ${artifact} is missing or not a regular file" >&2
+              exit 1
+            fi
+            if [ ! -s "${artifact}" ]; then
+              echo "Expected Darwin arm64 artifact ${artifact} is empty" >&2
+              exit 1
+            fi
+          done
+
       - name: Upload Darwin artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: ${{ inputs.artifact_prefix }}-darwin
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
+          path: dist/lopper_${{ inputs.tag }}_darwin_arm64.tar.gz
+          if-no-files-found: error
 
-  publish-ghcr-amd64:
+  prepare-ghcr:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - architecture: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - architecture: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Compute image metadata
+        id: image_meta
+        run: |
+          echo "commit=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Compute image name
+        id: image
+        run: |
+          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          echo "name=ghcr.io/${owner}/lopper" >> "$GITHUB_OUTPUT"
+
+      - name: Compute image tags
+        id: image_tags
+        shell: bash
+        env:
+          IMAGE_TAGS: ${{ inputs.image_tags }}
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          IMAGE_ARCH_SUFFIX: -${{ matrix.architecture }}
+        run: |
+          set -euo pipefail
+          bash scripts/release-image-tags.sh > image-tags.txt
+          {
+            echo 'tags<<EOF'
+            cat image-tags.txt
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Build OCI publication payload
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./Dockerfile
+          build-args: |
+            VERSION=${{ inputs.tag }}
+            GIT_COMMIT=${{ steps.image_meta.outputs.commit }}
+            BUILD_DATE=${{ steps.image_meta.outputs.build_date }}
+            BUILD_CHANNEL=${{ inputs.build_channel }}
+          labels: |
+            org.opencontainers.image.created=${{ steps.image_meta.outputs.build_date }}
+            org.opencontainers.image.revision=${{ inputs.source_sha || github.sha }}
+            org.opencontainers.image.version=${{ inputs.tag }}
+          push: false
+          platforms: ${{ matrix.platform }}
+          tags: ${{ steps.image_tags.outputs.tags }}
+          outputs: type=oci,dest=${{ runner.temp }}/ghcr-${{ matrix.architecture }}-publication/layout,tar=false
+          provenance: false
+          sbom: false
+
+      - name: Prepare publication metadata
+        shell: bash
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+          PLATFORM: ${{ matrix.platform }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          BUILD_COMMIT: ${{ steps.image_meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.image_meta.outputs.build_date }}
+          BUILD_CHANNEL: ${{ inputs.build_channel }}
+        run: |
+          set -euo pipefail
+          payload_root="${RUNNER_TEMP}/ghcr-${ARCHITECTURE}-publication"
+          install -m 0600 image-tags.txt "${payload_root}/image-tags.txt"
+          jq -n \
+            --arg source_sha "${SOURCE_SHA}" \
+            --arg image_name "${IMAGE_NAME}" \
+            --arg platform "${PLATFORM}" \
+            --arg tag "${RELEASE_TAG}" \
+            --arg build_commit "${BUILD_COMMIT}" \
+            --arg build_date "${BUILD_DATE}" \
+            --arg build_channel "${BUILD_CHANNEL}" \
+            '{
+              source_sha: $source_sha,
+              image_name: $image_name,
+              platform: $platform,
+              tag: $tag,
+              build_commit: $build_commit,
+              build_date: $build_date,
+              build_channel: $build_channel
+            }' > "${payload_root}/publication.json"
+          (
+            cd "${payload_root}"
+            find -P . -type f ! -path './SHA256SUMS' -print0 \
+              | LC_ALL=C sort -z \
+              | xargs -0 -r sha256sum
+          ) > "${payload_root}/SHA256SUMS"
+
+      - name: Upload OCI publication payload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: ghcr-${{ matrix.architecture }}-publication-payload
+          path: ${{ runner.temp }}/ghcr-${{ matrix.architecture }}-publication
+
+  publish-ghcr-images:
+    needs:
+      - build-linux-windows
+      - build-darwin
+      - prepare-ghcr
+    outputs:
+      amd64_digest: ${{ steps.publish_amd64.outputs.digest }}
+      arm64_digest: ${{ steps.publish_arm64.outputs.digest }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Download amd64 OCI publication payload
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ghcr-amd64-publication-payload
+          path: ${{ runner.temp }}/ghcr-amd64-publication
+
+      - name: Download arm64 OCI publication payload
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ghcr-arm64-publication-payload
+          path: ${{ runner.temp }}/ghcr-arm64-publication
+
+      - name: Validate OCI publication payloads
+        id: validate
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          EXPECTED_TAG: ${{ inputs.tag }}
+          EXPECTED_BUILD_CHANNEL: ${{ inputs.build_channel }}
+          EXPECTED_IMAGE_TAGS: ${{ inputs.image_tags }}
+        run: |
+          set -euo pipefail
+          expected_source_sha="${EXPECTED_SOURCE_SHA}"
+          expected_image_tags="${EXPECTED_IMAGE_TAGS}"
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          expected_image_name="ghcr.io/${owner}/lopper"
+
+          if [[ ! "${expected_source_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid immutable source SHA in OCI publication payloads."
+            exit 1
+          fi
+
+          validate_payload() {
+            local architecture="$1"
+            local platform="$2"
+            local tag_suffix="-$1"
+            local payload_root="${RUNNER_TEMP}/ghcr-${architecture}-publication"
+            local layout_root="${payload_root}/layout"
+            local metadata_file="${payload_root}/publication.json"
+            local tags_file="${payload_root}/image-tags.txt"
+            local checksums_file="${payload_root}/SHA256SUMS"
+            local required
+            for required in \
+              "${layout_root}" \
+              "${layout_root}/blobs/sha256" \
+              "${layout_root}/oci-layout" \
+              "${layout_root}/index.json" \
+              "${metadata_file}" \
+              "${tags_file}" \
+              "${checksums_file}"; do
+              if [ ! -e "${required}" ]; then
+                echo "::error::Missing ${architecture} publication payload path: ${required}."
+                exit 1
+              fi
+            done
+            if find -P "${payload_root}" ! -type d ! -type f -print -quit | grep -q .; then
+              echo "::error::${architecture} publication payload must contain only regular files and directories."
+              exit 1
+            fi
+
+            local file_count
+            local total_bytes
+            file_count="$(find -P "${payload_root}" -type f | wc -l | tr -d '[:space:]')"
+            total_bytes="$(find -P "${payload_root}" -type f -printf '%s\n' | awk '{ total += $1 } END { print total + 0 }')"
+            if [ "${file_count}" -lt 6 ] || [ "${file_count}" -gt 256 ] || [ "${total_bytes}" -gt 536870912 ]; then
+              echo "::error::${architecture} artifact payload exceeds file-count or size bounds."
+              exit 1
+            fi
+
+            local payload_path
+            local relative_path
+            while IFS= read -r payload_path; do
+              relative_path="${payload_path#"${payload_root}/"}"
+              case "${relative_path}" in
+                SHA256SUMS|publication.json|image-tags.txt|layout/oci-layout|layout/index.json|layout/manifest.json) ;;
+                layout/blobs/sha256/*)
+                  if [[ ! "${relative_path##*/}" =~ ^[0-9a-f]{64}$ ]]; then
+                    echo "::error::Unexpected ${architecture} OCI blob path: ${relative_path}."
+                    exit 1
+                  fi
+                  ;;
+                *)
+                  echo "::error::Unexpected ${architecture} publication payload path: ${relative_path}."
+                  exit 1
+                  ;;
+              esac
+            done < <(find -P "${payload_root}" -type f -print)
+            while IFS= read -r payload_path; do
+              relative_path="${payload_path#"${payload_root}/"}"
+              case "${relative_path}" in
+                "${payload_root}"|layout|layout/blobs|layout/blobs/sha256) ;;
+                *)
+                  echo "::error::Unexpected ${architecture} publication payload directory: ${relative_path}."
+                  exit 1
+                  ;;
+              esac
+            done < <(find -P "${payload_root}" -type d -print)
+
+            if [ "$(stat -c '%s' "${metadata_file}")" -gt 16384 ] \
+              || [ "$(stat -c '%s' "${tags_file}")" -gt 16384 ] \
+              || [ "$(stat -c '%s' "${checksums_file}")" -gt 32768 ]; then
+              echo "::error::${architecture} publication metadata exceeds size bounds."
+              exit 1
+            fi
+            local computed_checksums="${RUNNER_TEMP}/ghcr-${architecture}-computed-SHA256SUMS"
+            (
+              cd "${payload_root}"
+              find -P . -type f ! -path './SHA256SUMS' -print0 \
+                | LC_ALL=C sort -z \
+                | xargs -0 -r sha256sum
+            ) > "${computed_checksums}"
+            if ! cmp -s "${checksums_file}" "${computed_checksums}" \
+              || ! (cd "${payload_root}" && sha256sum --check --strict SHA256SUMS >/dev/null); then
+              echo "::error::${architecture} publication payload checksum validation failed."
+              exit 1
+            fi
+            rm -f "${computed_checksums}"
+            if ! jq -e \
+              --arg source_sha "${expected_source_sha}" \
+              --arg image_name "${expected_image_name}" \
+              --arg platform "${platform}" \
+              --arg tag "${EXPECTED_TAG}" \
+              --arg build_channel "${EXPECTED_BUILD_CHANNEL}" \
+              'type == "object"
+                and length == 7
+                and .source_sha == $source_sha
+                and .image_name == $image_name
+                and .platform == $platform
+                and .tag == $tag
+                and .build_commit == ($source_sha[0:12])
+                and (.build_date | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+                and .build_channel == $build_channel' "${metadata_file}" >/dev/null; then
+              echo "::error::${architecture} publication metadata does not match immutable release inputs."
+              exit 1
+            fi
+
+            local image_ref
+            local image_tag
+            local tag_count=0
+            local -A seen_tags=()
+            while IFS= read -r image_ref; do
+              if [[ "${image_ref}" != "${expected_image_name}:"* ]]; then
+                echo "::error::unexpected image reference in ${architecture} publication payload."
+                exit 1
+              fi
+              image_tag="${image_ref#"${expected_image_name}:"}"
+              if [[ ! "${image_tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] || [[ "${image_tag}" != *"${tag_suffix}" ]]; then
+                echo "::error::unexpected image reference in ${architecture} publication payload."
+                exit 1
+              fi
+              if [[ -n "${seen_tags[${image_ref}]:-}" ]]; then
+                echo "::error::Duplicate ${architecture} publication image reference."
+                exit 1
+              fi
+              seen_tags["${image_ref}"]=1
+              tag_count=$((tag_count + 1))
+            done < "${tags_file}"
+            if [ "${tag_count}" -lt 1 ] || [ "${tag_count}" -gt 16 ]; then
+              echo "::error::${architecture} publication tag count is outside bounds."
+              exit 1
+            fi
+
+            local expected_tags_file="${RUNNER_TEMP}/ghcr-${architecture}-expected-image-tags.txt"
+            : > "${expected_tags_file}"
+            local expected_tag_count=0
+            local -A expected_seen_tags=()
+            local raw_tag
+            local tag
+            local expected_image_ref
+            while IFS= read -r raw_tag || [[ -n "${raw_tag}" ]]; do
+              tag="${raw_tag}"
+              tag="${tag%$'\r'}"
+              tag="${tag#"${tag%%[![:space:]]*}"}"
+              tag="${tag%"${tag##*[![:space:]]}"}"
+              if [[ -z "${tag}" ]]; then
+                continue
+              fi
+              if [[ ! "${tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] \
+                || [[ "${tag}" == *-amd64 ]] || [[ "${tag}" == *-arm64 ]]; then
+                echo "::error::unexpected image reference in immutable architecture inputs."
+                exit 1
+              fi
+              expected_image_ref="${expected_image_name}:${tag}-${architecture}"
+              if [[ -n "${expected_seen_tags[${expected_image_ref}]:-}" ]]; then
+                echo "::error::Duplicate immutable architecture image reference."
+                exit 1
+              fi
+              expected_seen_tags["${expected_image_ref}"]=1
+              printf '%s\n' "${expected_image_ref}" >> "${expected_tags_file}"
+              expected_tag_count=$((expected_tag_count + 1))
+            done <<< "${expected_image_tags}"
+            if [ "${expected_tag_count}" -lt 1 ] || [ "${expected_tag_count}" -gt 16 ]; then
+              echo "::error::Immutable architecture input tag count is outside bounds."
+              exit 1
+            fi
+            if ! cmp -s "${tags_file}" "${expected_tags_file}"; then
+              echo "::error::${architecture} publication image references do not match immutable release inputs."
+              exit 1
+            fi
+            rm -f "${expected_tags_file}"
+
+            if ! jq -e '.imageLayoutVersion == "1.0.0"' "${layout_root}/oci-layout" >/dev/null \
+              || ! jq -e '.schemaVersion == 2 and (.manifests | type == "array")' "${layout_root}/index.json" >/dev/null; then
+              echo "::error::Invalid ${architecture} OCI image layout."
+              exit 1
+            fi
+            local blob
+            local expected_digest
+            local actual_digest
+            while IFS= read -r blob; do
+              expected_digest="$(basename "${blob}")"
+              actual_digest="$(sha256sum "${blob}" | cut -d ' ' -f 1)"
+              if [ "${actual_digest}" != "${expected_digest}" ]; then
+                echo "::error::${architecture} OCI blob digest mismatch."
+                exit 1
+              fi
+            done < <(find -P "${layout_root}/blobs/sha256" -type f -print)
+
+            local -a image_digests
+            mapfile -t image_digests < <(jq -r \
+              --arg architecture "${architecture}" \
+              '.manifests[]
+                | select(.platform.os == "linux" and .platform.architecture == $architecture)
+                | select((.annotations["vnd.docker.reference.type"] // "") != "attestation-manifest")
+                | .digest' "${layout_root}/index.json" | sort -u)
+            if [ "${#image_digests[@]}" -ne 1 ] || [[ ! "${image_digests[0]}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::${architecture} OCI layout must contain exactly one unique ${platform} image digest."
+              exit 1
+            fi
+
+            local image_digest="${image_digests[0]}"
+            local manifest_file="${layout_root}/blobs/sha256/${image_digest#sha256:}"
+            local config_digest
+            config_digest="$(jq -r '.config.digest // empty' "${manifest_file}")"
+            if [[ ! "${config_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::${architecture} OCI image config digest is invalid."
+              exit 1
+            fi
+            local config_file="${layout_root}/blobs/sha256/${config_digest#sha256:}"
+            if ! jq -e \
+              --arg source_sha "${expected_source_sha}" \
+              --arg release_tag "${EXPECTED_TAG}" \
+              --arg architecture "${architecture}" \
+              '.architecture == $architecture
+                and .os == "linux"
+                and .config.Labels["org.opencontainers.image.revision"] == $source_sha
+                and .config.Labels["org.opencontainers.image.version"] == $release_tag
+                and ((.config.OnBuild // []) | length == 0)' "${config_file}" >/dev/null; then
+              echo "::error::${architecture} OCI image identity or OnBuild policy is invalid."
+              exit 1
+            fi
+
+            chmod -R a-w "${payload_root}"
+            {
+              echo "${architecture}_digest=${image_digest}"
+              echo "${architecture}_tags<<EOF_${architecture}"
+              cat "${tags_file}"
+              echo "EOF_${architecture}"
+            } >> "${GITHUB_OUTPUT}"
+          }
+
+          validate_payload amd64 linux/amd64
+          validate_payload arm64 linux/arm64
+
+      - name: Prepare trusted image promotion Dockerfiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          for architecture in amd64 arm64; do
+            promotion_root="${RUNNER_TEMP}/ghcr-${architecture}-promotion"
+            mkdir -p "${promotion_root}"
+            printf '%s\n' 'FROM prepared' > "${promotion_root}/Dockerfile"
+            chmod 0444 "${promotion_root}/Dockerfile"
+          done
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish amd64 release image
+        id: publish_amd64
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: ${{ runner.temp }}/ghcr-amd64-promotion
+          file: ${{ runner.temp }}/ghcr-amd64-promotion/Dockerfile
+          build-contexts: prepared=oci-layout://${{ runner.temp }}/ghcr-amd64-publication/layout@${{ steps.validate.outputs.amd64_digest }}
+          platforms: linux/amd64
+          tags: ${{ steps.validate.outputs.amd64_tags }}
+          push: true
+          provenance: false
+          sbom: true
+
+      - name: Publish arm64 release image
+        id: publish_arm64
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: ${{ runner.temp }}/ghcr-arm64-promotion
+          file: ${{ runner.temp }}/ghcr-arm64-promotion/Dockerfile
+          build-contexts: prepared=oci-layout://${{ runner.temp }}/ghcr-arm64-publication/layout@${{ steps.validate.outputs.arm64_digest }}
+          platforms: linux/arm64
+          tags: ${{ steps.validate.outputs.arm64_tags }}
+          push: true
+          provenance: false
+          sbom: true
+
+  prepare-ghcr-manifest:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          ref: ${{ inputs.source_sha || github.sha }}
-
-      - name: Compute image metadata
-        id: image_meta
-        run: |
-          echo "commit=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
-          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-
       - name: Compute image name
         id: image
         run: |
           owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
           echo "name=ghcr.io/${owner}/lopper" >> "$GITHUB_OUTPUT"
 
-      - name: Compute amd64 image tags
+      - name: Compute manifest image tags
         id: image_tags
         shell: bash
         env:
           IMAGE_TAGS: ${{ inputs.image_tags }}
           IMAGE_NAME: ${{ steps.image.outputs.name }}
-          IMAGE_ARCH_SUFFIX: -amd64
         run: |
           set -euo pipefail
-          bash scripts/release-image-tags.sh > image-tags.txt
-          {
-            echo 'tags<<EOF'
-            cat image-tags.txt
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
+          valid_image_tag_pattern='^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+          declare -a sanitized_tags=()
+          while IFS= read -r raw_tag || [[ -n "$raw_tag" ]]; do
+            tag="${raw_tag%$'\r'}"
+            tag="${tag#"${tag%%[![:space:]]*}"}"
+            tag="${tag%"${tag##*[![:space:]]}"}"
+            if [[ -z "$tag" ]]; then
+              continue
+            fi
+            if [[ ! "$tag" =~ $valid_image_tag_pattern ]]; then
+              printf '::error::Malformed image tag rejected. Tags must match %s.\n' "$valid_image_tag_pattern" >&2
+              printf 'Rejected image tag: %q\n' "$tag" >&2
+              exit 1
+            fi
+            sanitized_tags+=("$tag")
+          done <<< "$IMAGE_TAGS"
+          if [[ "${#sanitized_tags[@]}" -eq 0 ]]; then
+            printf '::error::No valid image tags were provided.\n' >&2
+            exit 1
+          fi
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+          image_tags_file="$(mktemp)"
+          for tag in "${sanitized_tags[@]}"; do
+            printf '%s:%s\n' "$IMAGE_NAME" "$tag" >> "$image_tags_file"
+          done
+          echo "file=$image_tags_file" >> "$GITHUB_OUTPUT"
 
-      - name: Log in to GHCR
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push amd64 release image
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: ./Dockerfile
-          build-args: |
-            VERSION=${{ inputs.tag }}
-            GIT_COMMIT=${{ steps.image_meta.outputs.commit }}
-            BUILD_DATE=${{ steps.image_meta.outputs.build_date }}
-            BUILD_CHANNEL=${{ inputs.build_channel }}
-          labels: |
-            org.opencontainers.image.created=${{ steps.image_meta.outputs.build_date }}
-            org.opencontainers.image.revision=${{ inputs.source_sha || github.sha }}
-            org.opencontainers.image.version=${{ inputs.tag }}
-          push: true
-          platforms: linux/amd64
-          tags: ${{ steps.image_tags.outputs.tags }}
-          provenance: false
-          sbom: true
-
-  publish-ghcr-arm64:
-    runs-on: ubuntu-24.04-arm
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          ref: ${{ inputs.source_sha || github.sha }}
-
-      - name: Compute image metadata
-        id: image_meta
-        run: |
-          echo "commit=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
-          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-
-      - name: Compute image name
-        id: image
-        run: |
-          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          echo "name=ghcr.io/${owner}/lopper" >> "$GITHUB_OUTPUT"
-
-      - name: Compute arm64 image tags
-        id: image_tags
+      - name: Prepare manifest publication payload
         shell: bash
         env:
-          IMAGE_TAGS: ${{ inputs.image_tags }}
+          SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
           IMAGE_NAME: ${{ steps.image.outputs.name }}
-          IMAGE_ARCH_SUFFIX: -arm64
+          RELEASE_TAG: ${{ inputs.tag }}
+          IMAGE_TAGS_FILE: ${{ steps.image_tags.outputs.file }}
         run: |
           set -euo pipefail
-          bash scripts/release-image-tags.sh > image-tags.txt
-          {
-            echo 'tags<<EOF'
-            cat image-tags.txt
-            echo 'EOF'
-          } >> "$GITHUB_OUTPUT"
+          payload_root="${RUNNER_TEMP}/ghcr-manifest-publication"
+          mkdir -p "${payload_root}"
+          install -m 0600 "${IMAGE_TAGS_FILE}" "${payload_root}/image-tags.txt"
+          jq -n \
+            --arg source_sha "${SOURCE_SHA}" \
+            --arg image_name "${IMAGE_NAME}" \
+            --arg tag "${RELEASE_TAG}" \
+            '{source_sha: $source_sha, image_name: $image_name, tag: $tag}' \
+            > "${payload_root}/publication.json"
+          (
+            cd "${payload_root}"
+            find -P . -type f ! -path './SHA256SUMS' -print0 \
+              | LC_ALL=C sort -z \
+              | xargs -0 -r sha256sum
+          ) > "${payload_root}/SHA256SUMS"
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-
-      - name: Log in to GHCR
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+      - name: Upload manifest publication payload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push arm64 release image
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          file: ./Dockerfile
-          build-args: |
-            VERSION=${{ inputs.tag }}
-            GIT_COMMIT=${{ steps.image_meta.outputs.commit }}
-            BUILD_DATE=${{ steps.image_meta.outputs.build_date }}
-            BUILD_CHANNEL=${{ inputs.build_channel }}
-          labels: |
-            org.opencontainers.image.created=${{ steps.image_meta.outputs.build_date }}
-            org.opencontainers.image.revision=${{ inputs.source_sha || github.sha }}
-            org.opencontainers.image.version=${{ inputs.tag }}
-          push: true
-          platforms: linux/arm64
-          tags: ${{ steps.image_tags.outputs.tags }}
-          provenance: false
-          sbom: true
+          name: ghcr-manifest-publication-payload
+          path: ${{ runner.temp }}/ghcr-manifest-publication
 
   publish-ghcr-manifest:
     needs:
-      - publish-ghcr-amd64
-      - publish-ghcr-arm64
+      - publish-ghcr-images
+      - prepare-ghcr-manifest
     runs-on: ubuntu-latest
     permissions:
-      contents: read
       packages: write
     steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - name: Download manifest publication payload
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          ref: ${{ inputs.source_sha || github.sha }}
+          name: ghcr-manifest-publication-payload
+          path: ${{ runner.temp }}/ghcr-manifest-publication
 
-      - name: Compute image name
-        id: image
+      - name: Validate manifest publication payload
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha || github.sha }}
+          EXPECTED_TAG: ${{ inputs.tag }}
+          EXPECTED_IMAGE_TAGS: ${{ inputs.image_tags }}
+          EXPECTED_AMD64_DIGEST: ${{ needs.publish-ghcr-images.outputs.amd64_digest }}
+          EXPECTED_ARM64_DIGEST: ${{ needs.publish-ghcr-images.outputs.arm64_digest }}
         run: |
-          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          echo "name=ghcr.io/${owner}/lopper" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          payload_root="${RUNNER_TEMP}/ghcr-manifest-publication"
+          metadata_file="${payload_root}/publication.json"
+          tags_file="${payload_root}/image-tags.txt"
+          checksums_file="${payload_root}/SHA256SUMS"
+          expected_source_sha="${EXPECTED_SOURCE_SHA}"
+          expected_image_tags="${EXPECTED_IMAGE_TAGS}"
+          amd64_digest="${EXPECTED_AMD64_DIGEST}"
+          arm64_digest="${EXPECTED_ARM64_DIGEST}"
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          expected_image_name="ghcr.io/${owner}/lopper"
+
+          if [[ ! "${expected_source_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid immutable source SHA in manifest publication payload."
+            exit 1
+          fi
+          if [[ ! "${amd64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]] \
+            || [[ ! "${arm64_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Published architecture image digests are invalid."
+            exit 1
+          fi
+          if [ ! -f "${metadata_file}" ] || [ ! -f "${tags_file}" ] || [ ! -f "${checksums_file}" ] \
+            || find -P "${payload_root}" ! -type d ! -type f -print -quit | grep -q .; then
+            echo "::error::Manifest publication payload is missing files or contains unsupported paths."
+            exit 1
+          fi
+          directory_count="$(find -P "${payload_root}" -type d | wc -l | tr -d '[:space:]')"
+          if [ "${directory_count}" -ne 1 ]; then
+            echo "::error::Manifest publication payload contains unexpected directories."
+            exit 1
+          fi
+          file_count="$(find -P "${payload_root}" -type f | wc -l | tr -d '[:space:]')"
+          total_bytes="$(find -P "${payload_root}" -type f -printf '%s\n' | awk '{ total += $1 } END { print total + 0 }')"
+          if [ "${file_count}" -ne 3 ] || [ "${total_bytes}" -gt 33280 ] \
+            || [ "$(stat -c '%s' "${metadata_file}")" -gt 16384 ] \
+            || [ "$(stat -c '%s' "${tags_file}")" -gt 16384 ] \
+            || [ "$(stat -c '%s' "${checksums_file}")" -gt 512 ]; then
+            echo "::error::Manifest artifact payload exceeds file-count or size bounds."
+            exit 1
+          fi
+          while IFS= read -r payload_file; do
+            relative_path="${payload_file#"${payload_root}/"}"
+            case "${relative_path}" in
+              SHA256SUMS|publication.json|image-tags.txt) ;;
+              *)
+                echo "::error::Unexpected manifest publication payload path."
+                exit 1
+                ;;
+            esac
+          done < <(find -P "${payload_root}" -type f -print)
+
+          checksum_pattern='^[0-9a-f]{64}  (\./(image-tags\.txt|publication\.json))$'
+          checksum_count=0
+          declare -A seen_checksum_paths=()
+          while IFS= read -r checksum_line || [[ -n "${checksum_line}" ]]; do
+            if [[ ! "${checksum_line}" =~ ${checksum_pattern} ]]; then
+              echo "::error::Manifest publication checksum syntax is invalid."
+              exit 1
+            fi
+            checksum_path="${BASH_REMATCH[1]}"
+            if [[ -n "${seen_checksum_paths[${checksum_path}]:-}" ]]; then
+              echo "::error::Manifest publication checksum paths must be unique."
+              exit 1
+            fi
+            seen_checksum_paths["${checksum_path}"]=1
+            checksum_count=$((checksum_count + 1))
+          done < "${checksums_file}"
+          if [ "${checksum_count}" -ne 2 ]; then
+            echo "::error::Manifest publication checksum count is invalid."
+            exit 1
+          fi
+          computed_checksums="${RUNNER_TEMP}/ghcr-manifest-computed-SHA256SUMS"
+          (
+            cd "${payload_root}"
+            find -P . -type f ! -path './SHA256SUMS' -print0 \
+              | LC_ALL=C sort -z \
+              | xargs -0 -r sha256sum
+          ) > "${computed_checksums}"
+          if ! cmp -s "${checksums_file}" "${computed_checksums}" \
+            || ! (cd "${payload_root}" && sha256sum --check --strict SHA256SUMS >/dev/null); then
+            echo "::error::Manifest publication payload checksum validation failed."
+            exit 1
+          fi
+          rm -f "${computed_checksums}"
+
+          if ! jq -e \
+            --arg source_sha "${expected_source_sha}" \
+            --arg image_name "${expected_image_name}" \
+            --arg tag "${EXPECTED_TAG}" \
+            'type == "object"
+              and length == 3
+              and .source_sha == $source_sha
+              and .image_name == $image_name
+              and .tag == $tag' "${metadata_file}" >/dev/null; then
+            echo "::error::Manifest publication metadata does not match immutable release inputs."
+            exit 1
+          fi
+
+          expected_tags_file="${RUNNER_TEMP}/ghcr-manifest-expected-image-tags.txt"
+          : > "${expected_tags_file}"
+          expected_tag_count=0
+          declare -A expected_seen_tags=()
+          while IFS= read -r raw_tag || [[ -n "${raw_tag}" ]]; do
+            tag="${raw_tag}"
+            tag="${tag%$'\r'}"
+            tag="${tag#"${tag%%[![:space:]]*}"}"
+            tag="${tag%"${tag##*[![:space:]]}"}"
+            if [[ -z "${tag}" ]]; then
+              continue
+            fi
+            if [[ ! "${tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] \
+              || [[ "${tag}" == *-amd64 ]] || [[ "${tag}" == *-arm64 ]]; then
+              echo "::error::unexpected image reference in immutable manifest inputs."
+              exit 1
+            fi
+            expected_image_ref="${expected_image_name}:${tag}"
+            if [[ -n "${expected_seen_tags[${expected_image_ref}]:-}" ]]; then
+              echo "::error::Duplicate manifest publication image reference."
+              exit 1
+            fi
+            expected_seen_tags["${expected_image_ref}"]=1
+            printf '%s:%s\n' "${expected_image_name}" "${tag}" >> "${expected_tags_file}"
+            expected_tag_count=$((expected_tag_count + 1))
+          done <<< "${expected_image_tags}"
+          if [ "${expected_tag_count}" -lt 1 ] || [ "${expected_tag_count}" -gt 16 ]; then
+            echo "::error::Immutable manifest input tag count is outside bounds."
+            exit 1
+          fi
+          if ! cmp -s "${tags_file}" "${expected_tags_file}"; then
+            echo "::error::Manifest publication image references do not match immutable release inputs."
+            exit 1
+          fi
+          rm -f "${expected_tags_file}"
+
+          tag_count=0
+          declare -A seen_tags=()
+          while IFS= read -r image_ref; do
+            if [[ "${image_ref}" != "${expected_image_name}:"* ]]; then
+              echo "::error::unexpected image reference in manifest publication payload."
+              exit 1
+            fi
+            image_tag="${image_ref#"${expected_image_name}:"}"
+            if [[ ! "${image_tag}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]] \
+              || [[ "${image_tag}" == *-amd64 ]] || [[ "${image_tag}" == *-arm64 ]]; then
+              echo "::error::unexpected image reference in manifest publication payload."
+              exit 1
+            fi
+            if [[ -n "${seen_tags[${image_ref}]:-}" ]]; then
+              echo "::error::Duplicate manifest publication image reference."
+              exit 1
+            fi
+            seen_tags["${image_ref}"]=1
+            tag_count=$((tag_count + 1))
+          done < "${tags_file}"
+          if [ "${tag_count}" -lt 1 ] || [ "${tag_count}" -gt 16 ]; then
+            echo "::error::Manifest publication tag count is outside bounds."
+            exit 1
+          fi
+          chmod -R a-w "${payload_root}"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
 
       - name: Log in to GHCR
-        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -326,15 +950,19 @@ jobs:
       - name: Publish multi-arch manifests
         shell: bash
         env:
-          IMAGE_TAGS: ${{ inputs.image_tags }}
-          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          IMAGE_TAGS_FILE: ${{ runner.temp }}/ghcr-manifest-publication/image-tags.txt
+          AMD64_DIGEST: ${{ needs.publish-ghcr-images.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ needs.publish-ghcr-images.outputs.arm64_digest }}
         run: |
           set -euo pipefail
-          bash scripts/release-image-tags.sh > image-tags.txt
+          amd64_digest="${AMD64_DIGEST}"
+          arm64_digest="${ARM64_DIGEST}"
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          expected_image_name="ghcr.io/${owner}/lopper"
           while IFS= read -r image_ref; do
             docker buildx imagetools create \
               -t "${image_ref}" \
-              "${image_ref}-amd64" \
-              "${image_ref}-arm64"
+              "${expected_image_name}@${amd64_digest}" \
+              "${expected_image_name}@${arm64_digest}"
             docker buildx imagetools inspect "${image_ref}"
-          done < image-tags.txt
+          done < "${IMAGE_TAGS_FILE}"

@@ -8,15 +8,18 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ben-ranford/lopper/internal/analysis"
 	"github.com/ben-ranford/lopper/internal/dashboard"
 	"github.com/ben-ranford/lopper/internal/featureflags"
 	"github.com/ben-ranford/lopper/internal/language"
 	"github.com/ben-ranford/lopper/internal/report"
+	"github.com/ben-ranford/lopper/internal/testutil"
 )
 
 type fakeAnalyser struct {
@@ -132,6 +135,8 @@ func TestHandleToolsListRegistersMutationToolsWhenFeatureEnabled(t *testing.T) {
 	assertRequiredSchemaFields(t, byName[toolApplyCodemod], "repoPath", "dependency", "confirmApply")
 	assertRequiredSchemaFields(t, byName[toolSaveBaseline], "repoPath", "baselineStorePath", "confirmSave")
 	assertRequiredSchemaFields(t, byName[toolSaveDashboardBaseline], "repoPath", "baselineStorePath", "confirmSave")
+	assertMutationCacheSchema(t, byName[toolApplyCodemod])
+	assertMutationCacheSchema(t, byName[toolSaveBaseline])
 }
 
 func assertToolOrder(t *testing.T, tools []toolSpec) {
@@ -176,6 +181,24 @@ func assertDependencySchema(t *testing.T, tool toolSpec) {
 	properties := tool.InputSchema["properties"].(map[string]any)
 	if _, ok := properties["topN"]; !ok {
 		t.Fatalf("dependency schema should advertise topN as accepted input")
+	}
+	if cacheReadOnly, ok := properties["cacheReadOnly"].(map[string]any); !ok || cacheReadOnly["default"] != true {
+		t.Fatalf("dependency schema should advertise read-only cache default, got %#v", properties["cacheReadOnly"])
+	}
+}
+
+func assertMutationCacheSchema(t *testing.T, tool toolSpec) {
+	t.Helper()
+	properties := tool.InputSchema["properties"].(map[string]any)
+	cacheReadOnly, ok := properties["cacheReadOnly"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s should advertise cacheReadOnly input", tool.Name)
+	}
+	if _, ok := cacheReadOnly["default"]; ok {
+		t.Fatalf("%s cacheReadOnly schema should not advertise a read-only default, got %#v", tool.Name, cacheReadOnly)
+	}
+	if description, ok := cacheReadOnly["description"].(string); ok && strings.Contains(description, "false is ignored") {
+		t.Fatalf("%s cacheReadOnly schema should not advertise ignored writes, got %#v", tool.Name, cacheReadOnly)
 	}
 }
 
@@ -373,6 +396,174 @@ func TestCallCompareBaselineAppliesBaselineDiff(t *testing.T) {
 	}
 }
 
+func TestCallAnalyseTopForcesReadOnlyCacheAndLeavesOutsidePathAbsent(t *testing.T) {
+	repoRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp root: %v", err)
+	}
+	repo := filepath.Join(repoRoot, "repo")
+	writeMCPJSFixture(t, repo)
+	outsideCache := filepath.Join(repoRoot, "outside-cache")
+	server := NewServer(Options{Analyzer: analysis.NewService()})
+
+	result := callToolResult(t, server, toolAnalyseTop, map[string]any{
+		"repoPath":      repo,
+		"topN":          1,
+		"language":      "js-ts",
+		"cachePath":     outsideCache,
+		"cacheReadOnly": false,
+	})
+	if result.IsError {
+		t.Fatalf("unexpected analyse error: %#v", result)
+	}
+	payload := result.StructuredContent.(analysisPayload)
+	if payload.Report.Cache == nil || payload.Report.Cache.Enabled || !payload.Report.Cache.ReadOnly {
+		t.Fatalf("expected disabled readonly cache metadata, got %#v", payload.Report.Cache)
+	}
+	if _, err := os.Stat(outsideCache); !os.IsNotExist(err) {
+		t.Fatalf("expected outside cache path to remain absent, got err=%v", err)
+	}
+}
+
+func TestCallAnalyseTopUsesInitializedCacheReadOnly(t *testing.T) {
+	repoRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp root: %v", err)
+	}
+	repo := filepath.Join(repoRoot, "repo")
+	writeMCPJSFixture(t, repo)
+	cachePath := filepath.Join(repo, ".lopper-cache")
+	for _, dirName := range []string{"keys", "objects"} {
+		if err := os.MkdirAll(filepath.Join(cachePath, dirName), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dirName, err)
+		}
+	}
+	testutil.MustWriteFile(t, filepath.Join(cachePath, "sentinel.txt"), "keep\n")
+	server := NewServer(Options{Analyzer: analysis.NewService()})
+
+	result := callToolResult(t, server, toolAnalyseTop, map[string]any{
+		"repoPath":      repo,
+		"topN":          1,
+		"language":      "js-ts",
+		"cacheReadOnly": false,
+	})
+	if result.IsError {
+		t.Fatalf("unexpected analyse error: %#v", result)
+	}
+	payload := result.StructuredContent.(analysisPayload)
+	if payload.Report.Cache == nil || !payload.Report.Cache.Enabled || !payload.Report.Cache.ReadOnly {
+		t.Fatalf("expected enabled readonly cache metadata, got %#v", payload.Report.Cache)
+	}
+	if payload.Report.Cache.Path != cachePath {
+		t.Fatalf("expected scoped analysis to preserve cache path %q, got %q", cachePath, payload.Report.Cache.Path)
+	}
+	for _, dirName := range []string{"keys", "objects"} {
+		entries, err := os.ReadDir(filepath.Join(cachePath, dirName))
+		if err != nil {
+			t.Fatalf("read %s: %v", dirName, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected initialized cache %s dir to remain untouched, got %#v", dirName, entries)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(cachePath, "sentinel.txt"))
+	if err != nil {
+		t.Fatalf("read sentinel: %v", err)
+	}
+	if string(data) != "keep\n" {
+		t.Fatalf("expected sentinel file to remain unchanged, got %q", string(data))
+	}
+}
+
+func TestCallAnalyseTopRejectsInitializedTraversalShapedOutsideCachePath(t *testing.T) {
+	repoRoot := t.TempDir()
+	repo := filepath.Join(repoRoot, "repo")
+	writeMCPJSFixture(t, repo)
+	outsideCache := filepath.Join(repoRoot, "outside", "cache")
+	if err := os.MkdirAll(filepath.Join(outsideCache, "keys"), 0o755); err != nil {
+		t.Fatalf("mkdir keys: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(outsideCache, "objects"), 0o755); err != nil {
+		t.Fatalf("mkdir objects: %v", err)
+	}
+	testutil.MustWriteFile(t, filepath.Join(outsideCache, "sentinel.txt"), "keep\n")
+	separator := string(os.PathSeparator)
+	traversalPath := repo + separator + ".." + separator + "outside" + separator + "cache"
+	server := NewServer(Options{Analyzer: analysis.NewService()})
+
+	result := callToolResult(t, server, toolAnalyseTop, map[string]any{
+		"repoPath":      repo,
+		"topN":          1,
+		"language":      "js-ts",
+		"cachePath":     traversalPath,
+		"cacheReadOnly": false,
+	})
+	if result.IsError {
+		t.Fatalf("unexpected analyse error: %#v", result)
+	}
+	payload := result.StructuredContent.(analysisPayload)
+	if payload.Report.Cache == nil || payload.Report.Cache.Enabled || !payload.Report.Cache.ReadOnly {
+		t.Fatalf("expected disabled readonly cache metadata, got %#v", payload.Report.Cache)
+	}
+	for _, dirName := range []string{"keys", "objects"} {
+		entries, err := os.ReadDir(filepath.Join(outsideCache, dirName))
+		if err != nil {
+			t.Fatalf("read %s: %v", dirName, err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected traversal-shaped outside cache %s dir to remain untouched, got %#v", dirName, entries)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(outsideCache, "sentinel.txt"))
+	if err != nil {
+		t.Fatalf("read sentinel: %v", err)
+	}
+	if string(data) != "keep\n" {
+		t.Fatalf("expected sentinel file to remain unchanged, got %q", string(data))
+	}
+}
+
+func TestCallAnalyseTopLeavesSymlinkedOutsideCachePathUnmodified(t *testing.T) {
+	repo := t.TempDir()
+	writeMCPJSFixture(t, repo)
+	outsideRoot := t.TempDir()
+	outsideCache := filepath.Join(outsideRoot, "cache")
+	testutil.MustWriteFile(t, filepath.Join(outsideCache, "sentinel.txt"), "keep\n")
+	linkPath := filepath.Join(repo, "linked-cache")
+	if err := os.Symlink(outsideCache, linkPath); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	server := NewServer(Options{Analyzer: analysis.NewService()})
+
+	result := callToolResult(t, server, toolAnalyseTop, map[string]any{
+		"repoPath":      repo,
+		"topN":          1,
+		"language":      "js-ts",
+		"cachePath":     linkPath,
+		"cacheReadOnly": false,
+	})
+	if result.IsError {
+		t.Fatalf("unexpected analyse error: %#v", result)
+	}
+	payload := result.StructuredContent.(analysisPayload)
+	if payload.Report.Cache == nil || payload.Report.Cache.Enabled || !payload.Report.Cache.ReadOnly {
+		t.Fatalf("expected disabled readonly cache metadata, got %#v", payload.Report.Cache)
+	}
+	if _, err := os.Stat(filepath.Join(outsideCache, "keys")); !os.IsNotExist(err) {
+		t.Fatalf("expected symlinked outside cache keys dir to remain absent, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outsideCache, "objects")); !os.IsNotExist(err) {
+		t.Fatalf("expected symlinked outside cache objects dir to remain absent, got err=%v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(outsideCache, "sentinel.txt"))
+	if err != nil {
+		t.Fatalf("read sentinel: %v", err)
+	}
+	if string(data) != "keep\n" {
+		t.Fatalf("expected sentinel file to remain unchanged, got %q", string(data))
+	}
+}
+
 func TestCallToolTimeoutCancelsAnalysis(t *testing.T) {
 	repo := t.TempDir()
 	fake := &fakeAnalyser{wait: true}
@@ -523,13 +714,202 @@ func assertAnalysisRequestBasics(t *testing.T, req analysis.Request) {
 
 func assertAnalysisRequestOptions(t *testing.T, req analysis.Request) {
 	t.Helper()
-	if req.Cache == nil || req.Cache.Enabled || req.Cache.Path != ".cache/lopper" || !req.Cache.ReadOnly {
+	if req.Cache == nil || req.Cache.Enabled || req.Cache.Path != ".cache/lopper" || req.Cache.ResolvedPath != "" || !req.Cache.ReadOnly {
 		t.Fatalf("unexpected cache options: %#v", req.Cache)
 	}
 	if req.RuntimeProfile != "browser-import" || req.RuntimeTracePath != "trace.ndjson" || !req.RuntimeTracePathExplicit {
 		t.Fatalf("unexpected runtime options: %#v", req)
 	}
 }
+
+func TestReadOnlyMCPAnalysisCacheOptionsPreservesImplicitDefaultIntent(t *testing.T) {
+	repo, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("resolve temp root: %v", err)
+	}
+	cachePath := filepath.Join(repo, ".lopper-cache")
+	for _, dirName := range []string{"keys", "objects"} {
+		if err := os.MkdirAll(filepath.Join(cachePath, dirName), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dirName, err)
+		}
+	}
+
+	options := readOnlyMCPAnalysisCacheOptions(repo, nil, "")
+	if options == nil || !options.Enabled || options.Path != "" || options.ResolvedPath != cachePath || !options.ReadOnly {
+		t.Fatalf("unexpected implicit default cache options: %#v", options)
+	}
+}
+
+func TestTrustedReadOnlyCacheAliasAllowsOnlyMacOSTempAlias(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS filesystem aliases are not available")
+	}
+	fixtureDir, err := os.MkdirTemp("/tmp", "lopper-cache-alias-")
+	if err != nil {
+		t.Fatalf("create alias fixture: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(fixtureDir); err != nil {
+			t.Errorf("remove alias fixture: %v", err)
+		}
+	})
+	resolvedPath, err := filepath.EvalSymlinks(fixtureDir)
+	if err != nil || resolvedPath != "/private"+fixtureDir {
+		t.Skip("macOS /tmp is not a /private/tmp alias")
+	}
+	cachePath := filepath.Join(fixtureDir, ".lopper-cache")
+	for _, dirName := range []string{"keys", "objects"} {
+		if err := os.MkdirAll(filepath.Join(cachePath, dirName), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dirName, err)
+		}
+	}
+	if !trustedReadOnlyCacheAlias(cachePath) {
+		t.Fatal("expected macOS /tmp alias to be trusted")
+	}
+	if !cachePathReadyForReadOnly(cachePath) {
+		t.Fatal("expected initialized cache through macOS /tmp alias to be reusable")
+	}
+}
+
+func TestTrustedReadOnlyCacheAliasRejectsNonTempPaths(t *testing.T) {
+	if trustedReadOnlyCacheAlias("/var/empty/lopper-cache") {
+		t.Fatal("unexpected trusted alias outside the fixed macOS temp path")
+	}
+}
+
+func TestTrustedReadOnlyCacheAliasForGOOS(t *testing.T) {
+	for name, test := range map[string]struct {
+		goos            string
+		path            string
+		want            bool
+		resolveSymlinks func(string) (string, error)
+	}{
+		"non-Darwin":    {goos: "linux", path: "/tmp/.lopper-cache"},
+		"relative path": {goos: "darwin", path: "tmp/.lopper-cache"},
+		"outside temp":  {goos: "darwin", path: "/var/empty/lopper-cache"},
+		"missing cache": {
+			goos: "darwin", path: "/tmp/lopper-cache-missing",
+			resolveSymlinks: func(string) (string, error) {
+				return "", os.ErrNotExist
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := trustedReadOnlyCacheAliasForGOOS(test.goos, test.path)
+			if test.resolveSymlinks != nil {
+				got = trustedReadOnlyCacheAliasForGOOSWithResolver(test.goos, test.path, test.resolveSymlinks)
+			}
+			if got != test.want {
+				t.Fatalf("trustedReadOnlyCacheAliasForGOOS(%q, %q) = %v, want %v", test.goos, test.path, got, test.want)
+			}
+		})
+	}
+}
+
+func TestCachePathReadyForReadOnlyForGOOSAcceptsMacOSTempAlias(t *testing.T) {
+	const cachePath = "/tmp/lopper-cache"
+	filesystem := fakeMCPTrustedAliasFilesystem(t, cachePath, "/tmp")
+
+	if !cachePathReadyForReadOnlyForGOOS("darwin", cachePath, filesystem) {
+		t.Fatal("expected initialized cache through trusted macOS /tmp alias to be reusable")
+	}
+}
+
+func TestCachePathReadyForReadOnlyForGOOSKeepsAliasFailuresClosed(t *testing.T) {
+	const cachePath = "/tmp/lopper-cache"
+	for name, test := range map[string]struct {
+		goos            string
+		path            string
+		resolvedPath    string
+		resolveSymlinks func(string) (string, error)
+	}{
+		"non-Darwin":   {goos: "linux", path: cachePath, resolvedPath: "/private" + cachePath},
+		"relative":     {goos: "darwin", path: "tmp/lopper-cache", resolvedPath: "/private/tmp/lopper-cache"},
+		"outside temp": {goos: "darwin", path: "/var/empty/lopper-cache", resolvedPath: "/private/var/empty/lopper-cache"},
+		"missing": {
+			goos: "darwin",
+			path: cachePath,
+			resolveSymlinks: func(string) (string, error) {
+				return "", os.ErrNotExist
+			},
+		},
+		"untrusted target": {goos: "darwin", path: cachePath, resolvedPath: "/tmp/lopper-cache"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			filesystem := fakeMCPTrustedAliasFilesystem(t, test.path, test.path)
+			if test.resolveSymlinks != nil {
+				filesystem.evalSymlinks = test.resolveSymlinks
+			} else {
+				filesystem.evalSymlinks = func(path string) (string, error) {
+					return test.resolvedPath, nil
+				}
+			}
+			if cachePathReadyForReadOnlyForGOOS(test.goos, test.path, filesystem) {
+				t.Fatal("unexpected trusted read-only cache alias")
+			}
+		})
+	}
+}
+
+func TestTrustedReadOnlyCacheAliasForGOOSAcceptsMacOSTempAlias(t *testing.T) {
+	const cachePath = "/tmp/lopper-cache"
+	resolver := func(path string) (string, error) {
+		if path != cachePath {
+			t.Fatalf("resolver path = %q, want %q", path, cachePath)
+		}
+		return "/private" + path, nil
+	}
+
+	if !trustedReadOnlyCacheAliasForGOOSWithResolver("darwin", cachePath, resolver) {
+		t.Fatal("expected trusted macOS /tmp alias")
+	}
+}
+
+func fakeMCPTrustedAliasFilesystem(t *testing.T, cachePath, symlinkPath string) cachePathFilesystem {
+	t.Helper()
+	cleanCachePath := filepath.Clean(cachePath)
+	cleanSymlinkPath := filepath.Clean(symlinkPath)
+	darwinCachePath := strings.ReplaceAll(cachePath, "\\", "/")
+	return cachePathFilesystem{
+		lstat: func(path string) (os.FileInfo, error) {
+			cleanPath := filepath.Clean(path)
+			if cleanPath == cleanSymlinkPath {
+				return &mcpCachePathTestFileInfo{mode: os.ModeSymlink}, nil
+			}
+			switch cleanPath {
+			case cleanCachePath, filepath.Dir(cleanCachePath), filepath.Clean("/"):
+				return &mcpCachePathTestFileInfo{mode: os.ModeDir}, nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		},
+		stat: func(path string) (os.FileInfo, error) {
+			switch filepath.Clean(path) {
+			case filepath.Join(cleanCachePath, "keys"), filepath.Join(cleanCachePath, "objects"):
+				return &mcpCachePathTestFileInfo{mode: os.ModeDir}, nil
+			default:
+				return nil, os.ErrNotExist
+			}
+		},
+		evalSymlinks: func(path string) (string, error) {
+			if path != darwinCachePath {
+				t.Fatalf("resolver path = %q, want %q", path, darwinCachePath)
+			}
+			return "/private" + darwinCachePath, nil
+		},
+	}
+}
+
+type mcpCachePathTestFileInfo struct {
+	mode os.FileMode
+}
+
+func (*mcpCachePathTestFileInfo) Name() string        { return "" }
+func (*mcpCachePathTestFileInfo) Size() int64         { return 0 }
+func (i *mcpCachePathTestFileInfo) Mode() os.FileMode { return i.mode }
+func (*mcpCachePathTestFileInfo) ModTime() time.Time  { return time.Time{} }
+func (i *mcpCachePathTestFileInfo) IsDir() bool       { return i.mode&os.ModeDir != 0 }
+func (*mcpCachePathTestFileInfo) Sys() any            { return nil }
 
 func assertAnalysisRequestThresholds(t *testing.T, req analysis.Request) {
 	t.Helper()
@@ -570,6 +950,14 @@ func sampleReport(repoPath string) report.Report {
 			UsedPercent:       50,
 		},
 	}
+}
+
+func writeMCPJSFixture(t *testing.T, repo string) {
+	t.Helper()
+	testutil.MustWriteFile(t, filepath.Join(repo, "package.json"), "{\n  \"name\": \"demo\"\n}\n")
+	testutil.MustWriteFile(t, filepath.Join(repo, "index.js"), "import { map } from \"lodash\"\nmap([1], (x) => x)\n")
+	testutil.MustWriteFile(t, filepath.Join(repo, "node_modules", "lodash", "package.json"), "{\n  \"main\": \"index.js\"\n}\n")
+	testutil.MustWriteFile(t, filepath.Join(repo, "node_modules", "lodash", "index.js"), "export function map() {}\n")
 }
 
 func mustJSON(t *testing.T, value any) json.RawMessage {

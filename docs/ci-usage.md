@@ -3,11 +3,13 @@
 This repository includes these GitHub Actions workflows:
 
 - `.github/workflows/ci.yml`: runs checks on pull requests
+- `.github/workflows/queue-me.yml`: serializes pull requests carrying the `queue-me` label, verifies the oldest numbered pull request contains current `main` with canonical PR-unique commit identity, and arms squash auto-merge
 - `.github/workflows/release.yml`: release-please-backed stable release workflow. On pushes to `main`, it creates or updates a release PR from Conventional Commits; when that release PR is merged, it creates a draft semver GitHub release, publishes assets, publishes images, optionally publishes the VS Code extension, publishes the draft release, updates the GitHub Action floating tags, and then updates the Homebrew tap with:
   - Linux/Windows artifacts from Ubuntu (cross-compiled with `zig`)
   - Darwin artifact from macOS (native arch)
   - GHCR multi-arch image (`linux/amd64`, `linux/arm64`) tagged with the release tag and `latest`
 - `.github/workflows/release-orchestration.yml`: reusable workflow invoked by `release.yml` and `rolling.yml` to build release artifacts and publish GHCR images
+- `.github/workflows/release-source-ci.yml`: read-only reusable workflow that validates the exact promoted source before stable or rolling artifact production starts
 - `.github/workflows/rolling.yml`: on merge to `main`, publishes a rolling prerelease with Linux/Windows/Darwin build artifacts plus source bundle assets, updates GHCR `rolling`, and updates Homebrew tap formula `lopper-rolling`
 - `.github/workflows/docker-ghcr.yml`: manual-only fallback to build/push the GHCR image on demand
 - `.github/workflows/memory-profiles.yml`: scheduled/manual alloc-space profiling for the watched hotspot packages (`dotnet`, `rust`, `analysis`, `golang`) with uploaded artifacts and a workflow summary
@@ -24,10 +26,32 @@ Stable release automation:
 - Release versioning and changelog generation are configured in `release-please-config.json` and tracked in `.release-please-manifest.json`.
 - The Go project release notes are generated into the root `CHANGELOG.md`; the VS Code extension keeps its own `extensions/vscode-lopper/CHANGELOG.md`.
 - The current stable version is also synced into `extensions/vscode-lopper/package.json` and `extensions/vscode-lopper/package-lock.json` by the release-please PR.
-- Manual `workflow_dispatch` runs accept a release tag/version plus an optional `source_sha`, resolve the selected source ref, and create or reuse the draft GitHub release when the tag is not already present.
-- Release commits should use Conventional Commit prefixes: `fix:` for patch releases, `feat:` for minor releases, and any type with a breaking-change marker (for example `feat!:` or `fix!:`) or a `BREAKING CHANGE:` footer for major releases.
+- Manual `workflow_dispatch` runs accept only a release tag/version, normalize it to the semver tag, validate the tag ref, resolve `refs/tags/<tag>` through the GitHub API, and derive the release source SHA from that immutable tag commit.
+- Manual retries only rebuild an existing GitHub release for the selected tag. The workflow reuses the existing published or draft release metadata and fails instead of creating a missing release.
+- Release commits should use Conventional Commit prefixes: `fix:` for patch fixes, `preview:` for opt-in feature work that remains on the current patch line, `feat:` for graduated features and minor releases, and any non-preview type with a breaking-change marker (for example `feat!:` or `fix!:`) or a `BREAKING CHANGE:` footer for major releases.
+- Release Please includes `preview:` commits under **Preview Features**. Its default versioning treats that custom type as patch, while the separate `feat(flags): graduate ...` PR requests the minor bump.
+- CI rejects breaking-change markers, Release Please override/nested-commit directives, and non-preview release-note subjects in preview PR commit messages and descriptions so a preview squash commit cannot escape the patch line.
 - Stable releases also publish the first-party action version refs. The release tag, such as `v1.7.0`, is the exact action ref; the workflow force-updates `v1` and `v1.7` to the same release commit for standard GitHub Actions major/minor pinning.
 - Set repository secret `RELEASE_PLEASE_TOKEN` to a PAT with contents and pull request write access so release-please-created PRs can trigger normal CI. If it is not configured, the workflow falls back to `MAIN_SYNC_PAT` and then `GITHUB_TOKEN`.
+
+## Pull request auto-merge queue
+
+`.github/workflows/queue-me.yml` provides a repository-hosted queue for the default branch without requiring GitHub's organization-only merge queue feature. Apply the `queue-me` label to any open, non-draft pull request targeting `main`. The controller evaluates labeled pull requests in ascending PR-number order, requires each candidate to already contain the exact current `main`, audits PR-unique commits for matching canonical user author and committer identity, and enables squash auto-merge so the existing ruleset remains authoritative for checks, Sonar, metadata, and resolved conversations. Because GitHub branch update would rewrite PR commits with the queue App bot as committer, the controller never rebases a branch itself; if a queued pull request does not yet contain current `main` or fails the identity audit, it records the blocker, skips to the next queued pull request, and retries the blocked entry only after that branch or `main` changes. A merge or any other push to `main` causes the next eligible entry to be audited against the new exact base. Removing `queue-me` disables that pull request's auto-merge and advances the remaining queue.
+
+The workflow uses `pull_request_target`, but it never checks out a repository tree. It downloads only `scripts/queue_me_controller.js` from the exact trusted `github.workflow_sha` through GitHub's Contents API, writes that blob to runner temporary storage, and executes it. API writes use a repository-scoped GitHub App installation token so label, comment, and auto-merge events can start normal CI without the recursive-workflow restrictions of `GITHUB_TOKEN`.
+
+Configure the controller once:
+
+1. Enable **Allow squash merging** under **Settings > General > Pull Requests**. The controller always uses squash merges.
+2. Enable **Allow auto-merge** in the same settings section. The controller relies on repository auto-merge while required checks are pending.
+3. Create and install a GitHub App on this repository with repository permissions `Contents: Read and write`, `Issues: Read and write`, `Pull requests: Read and write`, and `Workflows: Read and write`. The Workflows permission lets queued maintenance pull requests update files under `.github/workflows`.
+4. Add the App's client ID as repository variable `QUEUE_APP_CLIENT_ID`.
+5. Add its private key as repository secret `QUEUE_APP_PRIVATE_KEY`.
+6. Run the `queue me` workflow manually once. This creates the `queue-me` label when it is missing and reports an empty queue successfully.
+
+If the App configuration is absent, the workflow exits successfully with a notice and performs no writes. Draft queue leaders, stale leaders, and identity-audit failures pause the queue and update one sticky status comment on the blocking pull request. Once a pull request branch contains the current default branch and passes the canonical author/committer audit, the existing `queue-me` label remains the trigger for normal squash auto-merge. The controller never requests reviews; ordinary review and stale-approval policy remains owned by the repository ruleset.
+
+Validate the no-credential path locally with `act workflow_dispatch -W .github/workflows/queue-me.yml --job advance --strict`; it must report the inactive-controller notice, skip token creation and API writes, and complete successfully.
 
 ## Example pipeline
 
@@ -40,10 +64,10 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
           go-version-file: go.mod
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
@@ -54,27 +78,48 @@ jobs:
   os-smoke:
     strategy:
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-26]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
         with:
           go-version-file: go.mod
       - run: make smoke
 ```
 
 On pull requests, `ci.yml` also runs lopper delta analysis against the PR base and posts/updates a bot comment.
-If `SONAR_TOKEN` is set, it additionally posts/updates a SonarQube summary comment.
+SonarCloud's repository integration reports its quality gate independently; `ci.yml` does not publish a custom SonarQube PR comment.
 When running locally with `act`, target the Linux-backed jobs explicitly (for example `act pull_request -W .github/workflows/ci.yml --job verify`), because Docker-based `act` environments do not provide hosted macOS runners.
 
 ## First-party GitHub Action
 
-Lopper ships the `Scan with Lopper` composite GitHub Action at the repository root. The action downloads a pinned Lopper release binary, builds `lopper analyse` arguments from named inputs, and supports the same CI outputs used by the CLI: threshold-gated analysis, JSON baselines, PR-comment markdown, and SARIF.
+Lopper ships the `Scan with Lopper` composite GitHub Action at the repository root. The action downloads a pinned Lopper release binary, builds Lopper arguments from named inputs, and supports the same CI outputs used by the CLI: threshold-gated analysis, JSON baselines, PR-comment markdown, SARIF, preview dashboard mode, and preview base/head PR review mode.
 
 Pin both the action ref and the `version` input for fully reproducible CI. The default `version: action` uses the matching concrete action tag when the workflow references a full release tag such as `v1.7.0`; when the workflow references a floating action tag such as `v1` or `v1.7`, it resolves the newest stable Lopper release in that series; otherwise it resolves the latest stable release. The action intentionally does not expose a raw `extra-args` passthrough, so shell values are never re-parsed by `eval` or another shell.
 
 The standard release workflow publishes the semver action ref and updates the floating action refs with every stable release.
+
+Preview action modes are explicitly gated:
+
+- `mode: dashboard` requires `enable-feature: action-dashboard-mode-preview`
+- `mode: pr-review` requires `enable-feature: dependency-surface-pr-review-preview`
+
+`mode: pr-review` accepts `pr-base` and `pr-head` as full immutable commit SHAs and does not infer merge bases. It creates detached temporary worktrees with Git hooks disabled and does not run package-manager or runtime test commands.
+
+```yaml
+- uses: ben-ranford/lopper@v1.9.0
+  with:
+    version: v1.9.0
+    mode: pr-review
+    repo: .
+    pr-base: ${{ github.event.pull_request.base.sha }}
+    pr-head: ${{ github.event.pull_request.head.sha }}
+    pr-review-format: markdown
+    pr-review-output: .artifacts/lopper-pr-review.md
+    pr-fail-on-regression: 'true'
+    enable-feature: dependency-surface-pr-review-preview,dependency-identity-preview
+```
 
 ### Pull request comment workflow
 
@@ -92,7 +137,7 @@ jobs:
   lopper:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
 
@@ -137,7 +182,7 @@ jobs:
 
       - name: Upsert Lopper PR comment
         if: ${{ always() }}
-        uses: actions/github-script@v9
+        uses: actions/github-script@373c709c69115d41ff229c7e5df9f8788daa9553
         with:
           script: |
             const fs = require('node:fs');
@@ -188,7 +233,10 @@ workspace and requires
 fetch a network vulnerability database. When
 `threshold-reachable-vulnerability-priority` is set above `off`, Lopper fails on
 reachable advisory findings at or above that priority; in baseline mode it gates
-only on newly introduced reachable findings.
+only on newly introduced reachable findings. Version-unevaluable advisory matches
+also fail closed for every non-`off` reachable-vulnerability threshold so blank,
+malformed, or unsupported version metadata stays actionable instead of being
+treated as safe.
 
 ### SARIF code-scanning workflow
 
@@ -207,7 +255,7 @@ jobs:
   lopper:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
       - name: Generate Lopper SARIF
         uses: ben-ranford/lopper@v1.7.0
@@ -235,7 +283,8 @@ jobs:
 - `make mod-check`: enforce `go mod tidy -diff` and `go mod verify`
 - `make dup-check`: fail when **new/changed Go lines** exceed duplication max percentage versus base ref (defaults: `DUPLICATION_MAX=3`, `DUPLICATION_TOKEN_THRESHOLD=55`, `DUPLICATION_BASE=origin/main`)
 - Dup checker is pinned to immutable revision `DUPL_VERSION=f008fcf5e62793d38bda510ee37aab8b0c68e76c`.
-- `make suppression-check`: fail when staged, working-tree, or branch-added source lines introduce inline suppression markers such as `nosonar`, `nosec`, `nolint`, `noqa`, `eslint-disable`, `ts-ignore`, `ts-expect-error`, and coverage-bypass comments
+- `make suppression-check`: fail closed when staged, working-tree, or branch-added source lines introduce inline suppression markers such as `nosonar`, `nosec`, `nolint`, `noqa`, `eslint-disable`, `ts-ignore`, `ts-expect-error`, and coverage-bypass comments unless each new exception includes tracking metadata. Set `SUPPRESSION_TRACKING_OUTPUT` to emit bounded JSON records for a trusted issue-publication job.
+- `make automation-integrity`: fail when GitHub Actions use mutable action refs, workflows use unapproved runners, automation examples lose JSON or mutation-guard contracts, release config is not parseable, or checked-in automation scripts fail syntax checks. This target requires Ruby, Node.js, Python 3, and POSIX shell tools; its runner allowlist is `ubuntu-latest`, `ubuntu-24.04-arm`, `macos-26`, and `macos-26-intel`.
 - `make format-check`: fail if `gofmt` changes are needed
 - `make security`: run `gosec`
 - `make vuln-check`: run `govulncheck`
@@ -245,13 +294,21 @@ jobs:
 - `make bench-gate`: compare curated memory benchmark deltas against a base ref (defaults: `MEMORY_BENCH_BASE=origin/main`, `MEMORY_BENCH_MAX_BYTES_PCT=15`, `MEMORY_BENCH_MAX_ALLOCS_PCT=10`)
 - `make cov`: run tests with coverage profile and enforce both minimum total coverage (`COVERAGE_MIN`, default `98`) and minimum per-package coverage (`COVERAGE_PACKAGE_MIN`, default `98`), excluding helper-only packages such as `internal/testutil`, `internal/testsupport`, and the local CI helper tool `tools/benchdelta`
 - `make smoke`: run cross-OS smoke checks (`mod-check + test-race + build`)
-- `make ci`: `format-check + mod-check + lint + actionlint + shellcheck + dup-check + suppression-check + security + vuln-check + test + test-leaks + test-race + bench-gate + build + cov`
+- `make ci`: `automation-integrity + format-check + mod-check + lint + actionlint + shellcheck + dup-check + suppression-check + security + vuln-check + test + test-leaks + test-race + bench-gate + build + cov`
 - `make mem-profiles`: capture package-focused alloc-space summaries for the watched hotspot packages and write them under `.artifacts/memory-profiles/`
 - `make toolchain-check`: verify required cross toolchain binaries plus `shellcheck`
 - `make toolchain-install`: install required OS toolchains (`go`, `zig`, `shellcheck`) on macOS/Linux
 - `make tools-install`: install pinned Go-based CI tools locally (`golangci-lint`, `gostyle`, `gosec`, `actionlint`, `govulncheck`)
 - `make setup`: bootstrap toolchain + module download + readiness checks
 - `make release VERSION=<tag>`: build release archives in `dist/` (host platform by default)
+
+Inline suppression tracking:
+
+- New inline analysis suppressions must include same-line metadata: `rationale=<why this exception is needed>; owner=<GitHub handle or team>; remove-when=<specific removal condition>`.
+- `make suppression-check` defaults to read-only detection. It validates the metadata and, when `SUPPRESSION_TRACKING_OUTPUT` is set, writes a bounded `lopper-inline-suppressions-v1` JSON artifact whose fingerprint is stable across ordinary line moves while retaining the current line as display metadata.
+- GitHub Actions jobs that execute PR-controlled code must not provide issue-write credentials to `make ci` or `make suppression-check`. The repository CI verify job uploads the bounded suppression artifact as tokenless detection evidence, and the separate trusted `publish-pr-reports` job recomputes authoritative records from the PR diff before using `issues: write` to create or update one tracking issue per suppression fingerprint.
+- Trusted manual callers may set `SUPPRESSION_TRACKING_MODE=track` with an authenticated `gh` CLI to create or update issues directly. Read-only CI, release, and rolling validation should keep the default detection mode.
+- Existing suppressions outside the current diff remain governed by the existing diff-scoped check and are not backfilled by this gate.
 
 Coverage artifacts:
 

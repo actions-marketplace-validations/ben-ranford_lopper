@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -66,6 +67,15 @@ func withFileSystem(t *testing.T, fsys FileSystem) {
 	})
 }
 
+func withRuntimeGOOS(t *testing.T, goos string) {
+	t.Helper()
+	originalGOOS := runtimeGOOS
+	runtimeGOOS = goos
+	t.Cleanup(func() {
+		runtimeGOOS = originalGOOS
+	})
+}
+
 func openTestRoot(t *testing.T, rootDir string) Root {
 	t.Helper()
 	root, err := (&osFileSystem{}).OpenRoot(rootDir)
@@ -80,11 +90,85 @@ func openTestRoot(t *testing.T, rootDir string) Root {
 	return root
 }
 
+func openPlainRoot(t *testing.T, rootDir string) Root {
+	t.Helper()
+	return &rootWithoutIdentity{Root: openTestRoot(t, rootDir)}
+}
+
+func canonicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err == nil && resolved != "" {
+		return resolved
+	}
+	return dir
+}
+
+func tempDirAliasPair(t *testing.T) (string, string, bool) {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return "", "", false
+	}
+
+	dir := t.TempDir()
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil || resolved == "" || resolved == dir {
+		return "", "", false
+	}
+	return dir, resolved, true
+}
+
+func uniqueTrustedAliasMissingPath(t *testing.T, leaf string) string {
+	t.Helper()
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+
+	dir, err := os.MkdirTemp(filepath.Join(string(os.PathSeparator), "tmp"), "lopper-safeio-")
+	if err != nil {
+		t.Skipf("trusted temp alias unavailable: %v", err)
+	}
+	base := filepath.Base(dir)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove trusted alias fixture %s: %v", dir, err)
+	}
+	return filepath.Join(string(os.PathSeparator), "tmp", base, leaf)
+}
+
+func assertFileContent(t *testing.T, path, want string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if string(data) != want {
+		t.Fatalf("unexpected content for %s: %q", path, string(data))
+	}
+}
+
+func assertPathAbsent(t *testing.T, path string) {
+	t.Helper()
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %s to be absent, got %v", path, err)
+	}
+}
+
+func statTestPath(t *testing.T, path string) fs.FileInfo {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return info
+}
+
 type fakeFileSystem struct {
-	base     FileSystem
-	abs      func(path string) (string, error)
-	rel      func(basepath, targpath string) (string, error)
-	openRoot func(name string) (Root, error)
+	base             FileSystem
+	abs              func(path string) (string, error)
+	rel              func(basepath, targpath string) (string, error)
+	openRoot         func(name string) (Root, error)
+	openRootNoFollow func(name string) (Root, error)
 }
 
 func (f *fakeFileSystem) fallback() FileSystem {
@@ -115,18 +199,42 @@ func (f *fakeFileSystem) OpenRoot(name string) (Root, error) {
 	return f.fallback().OpenRoot(name)
 }
 
+func (f *fakeFileSystem) OpenRootNoFollow(name string) (Root, error) {
+	if f.openRootNoFollow != nil {
+		return f.openRootNoFollow(name)
+	}
+	if f.openRoot != nil {
+		return f.openRoot(name)
+	}
+	return f.fallback().OpenRootNoFollow(name)
+}
+
 type fakeRoot struct {
 	Root
-	open     func(name string) (File, error)
-	openFile func(name string, flag int, perm os.FileMode) (File, error)
-	rename   func(oldName, newName string) error
-	remove   func(name string) error
-	close    func() error
+	chmod               func(name string, perm os.FileMode) error
+	mkdirAll            func(name string, perm os.FileMode) error
+	open                func(name string) (File, error)
+	openFile            func(name string, flag int, perm os.FileMode) (File, error)
+	openRoot            func(name string) (Root, error)
+	lstat               func(name string) (fs.FileInfo, error)
+	mkdir               func(name string, perm os.FileMode) error
+	link                func(oldName, newName string) error
+	linkIfMatches       func(oldName, newName string, expected fs.FileInfo, message string) error
+	rename              func(oldName, newName string) error
+	renameNoReplace     func(oldName, newName string) error
+	renameNoReplaceInto func(oldName string, newRoot Root, newName string) error
+	renameIfMatches     func(oldName, newName string, expected fs.FileInfo, message string) error
+	remove              func(name string) error
+	removeIfMatches     func(name string, expected fs.FileInfo, message string) error
+	close               func() error
 }
 
 func (r *fakeRoot) Open(name string) (File, error) {
 	if r.open != nil {
 		return r.open(name)
+	}
+	if r.Root == nil {
+		return nil, errors.ErrUnsupported
 	}
 	return r.Root.Open(name)
 }
@@ -138,6 +246,68 @@ func (r *fakeRoot) OpenFile(name string, flag int, perm os.FileMode) (File, erro
 	return r.Root.OpenFile(name, flag, perm)
 }
 
+func (r *fakeRoot) OpenRoot(name string) (Root, error) {
+	if r.openRoot != nil {
+		return r.openRoot(name)
+	}
+	return r.Root.OpenRoot(name)
+}
+
+func (r *fakeRoot) Lstat(name string) (fs.FileInfo, error) {
+	if r.lstat != nil {
+		return r.lstat(name)
+	}
+	if r.Root == nil {
+		return nil, errors.ErrUnsupported
+	}
+	return r.Root.Lstat(name)
+}
+
+func (r *fakeRoot) Mkdir(name string, perm os.FileMode) error {
+	if r.mkdir != nil {
+		return r.mkdir(name, perm)
+	}
+	return r.Root.Mkdir(name, perm)
+}
+
+func (r *fakeRoot) Chmod(name string, perm os.FileMode) error {
+	if r.chmod != nil {
+		return r.chmod(name, perm)
+	}
+	return r.Root.Chmod(name, perm)
+}
+
+func (r *fakeRoot) MkdirAll(name string, perm os.FileMode) error {
+	if r.mkdirAll != nil {
+		return r.mkdirAll(name, perm)
+	}
+	return r.Root.MkdirAll(name, perm)
+}
+
+func (r *fakeRoot) Link(oldName, newName string) error {
+	if r.link != nil {
+		return r.link(oldName, newName)
+	}
+	if r.Root == nil {
+		return errors.ErrUnsupported
+	}
+	return r.Root.Link(oldName, newName)
+}
+
+func (r *fakeRoot) verifyPathMatches(name string, expected fs.FileInfo, message string) error {
+	return verifyPublishedPathMatchesInfo(r, name, expected, message)
+}
+
+func (r *fakeRoot) LinkIfMatches(oldName, newName string, expected fs.FileInfo, message string) error {
+	if r.linkIfMatches != nil {
+		return r.linkIfMatches(oldName, newName, expected, message)
+	}
+	if err := r.verifyPathMatches(oldName, expected, message); err != nil {
+		return err
+	}
+	return r.Link(oldName, newName)
+}
+
 func (r *fakeRoot) Rename(oldName, newName string) error {
 	if r.rename != nil {
 		return r.rename(oldName, newName)
@@ -145,11 +315,52 @@ func (r *fakeRoot) Rename(oldName, newName string) error {
 	return r.Root.Rename(oldName, newName)
 }
 
+func (r *fakeRoot) RenameNoReplace(oldName, newName string) error {
+	if r.renameNoReplace != nil {
+		return r.renameNoReplace(oldName, newName)
+	}
+	return RenameNoReplace(r.Root, oldName, newName)
+}
+
+func (r *fakeRoot) RenameNoReplaceInto(oldName string, newRoot Root, newName string) error {
+	if r.renameNoReplaceInto != nil {
+		return r.renameNoReplaceInto(oldName, newRoot, newName)
+	}
+	return RenameNoReplaceInto(r.Root, oldName, newRoot, newName)
+}
+
+func (r *fakeRoot) RenameIfMatches(oldName, newName string, expected fs.FileInfo, message string) error {
+	if r.renameIfMatches != nil {
+		return r.renameIfMatches(oldName, newName, expected, message)
+	}
+	if err := r.verifyPathMatches(oldName, expected, message); err != nil {
+		return err
+	}
+	return r.Rename(oldName, newName)
+}
+
+func (r *fakeRoot) RenameIfMatchesState(oldName, newName string, expected fs.FileInfo, message string) (bool, error) {
+	return true, r.RenameIfMatches(oldName, newName, expected, message)
+}
+
 func (r *fakeRoot) Remove(name string) error {
 	if r.remove != nil {
 		return r.remove(name)
 	}
+	if r.Root == nil {
+		return nil
+	}
 	return r.Root.Remove(name)
+}
+
+func (r *fakeRoot) RemoveIfMatches(name string, expected fs.FileInfo, message string) error {
+	if r.removeIfMatches != nil {
+		return r.removeIfMatches(name, expected, message)
+	}
+	if err := r.verifyPathMatches(name, expected, message); err != nil {
+		return err
+	}
+	return r.Remove(name)
 }
 
 func (r *fakeRoot) Close() error {
