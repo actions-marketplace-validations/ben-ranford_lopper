@@ -199,12 +199,27 @@ func expressionComplete(expr string) bool {
 	return scanner.complete()
 }
 
+// Bound repeated splitting and recursion when reading untrusted manifest arrays.
+const maxModuleArrayDepth = 32
+
+func moduleArrayDepthWarning() string {
+	return fmt.Sprintf("array nesting exceeds limit of %d", maxModuleArrayDepth)
+}
+
 func parseModuleExpression(expr string) ([]string, []string) {
+	return parseModuleExpressionAtDepth(expr, 0)
+}
+
+func parseModuleExpressionAtDepth(expr string, depth int) ([]string, []string) {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
 		return nil, nil
 	}
 	if inner, ok := unwrapArrayExpression(expr); ok {
+		if depth >= maxModuleArrayDepth {
+			return nil, []string{moduleArrayDepthWarning()}
+		}
+		depth++
 		expr = inner
 	}
 
@@ -216,7 +231,7 @@ func parseModuleExpression(expr string) ([]string, []string) {
 		if item == "" {
 			continue
 		}
-		parsed, dynamic, warning := parseModuleExpressionItem(item)
+		parsed, dynamic, warning := parseModuleExpressionItemAtDepth(item, depth)
 		if warning != "" {
 			warnings = append(warnings, warning)
 		}
@@ -233,17 +248,24 @@ func parseModuleExpression(expr string) ([]string, []string) {
 }
 
 func parseModuleExpressionItem(item string) (string, bool, string) {
+	return parseModuleExpressionItemAtDepth(item, 0)
+}
+
+func parseModuleExpressionItemAtDepth(item string, depth int) (string, bool, string) {
 	item = strings.TrimSpace(item)
 	if item == "" {
 		return "", false, ""
 	}
 	if inner, ok := unwrapArrayExpression(item); ok {
-		modules, warnings := parseModuleExpression(inner)
+		if depth >= maxModuleArrayDepth {
+			return "", false, moduleArrayDepthWarning()
+		}
+		modules, warnings := parseModuleExpressionAtDepth(inner, depth+1)
+		if len(modules) == 1 {
+			return modules[0], false, strings.Join(warnings, "; ")
+		}
 		if len(warnings) > 0 {
 			return "", false, strings.Join(warnings, "; ")
-		}
-		if len(modules) == 1 {
-			return modules[0], false, ""
 		}
 		if len(modules) > 1 {
 			return "", false, "nested module list produced multiple values"
@@ -284,7 +306,7 @@ func parsePowerShellImports(content []byte, filePath string, declared map[string
 	return imports, warnings
 }
 
-func parsePowerShellLine(line string, filePath string, lineNo int, declared map[string]struct{}) ([]importBinding, []string) {
+func parsePowerShellLine(line, filePath string, lineNo int, declared map[string]struct{}) ([]importBinding, []string) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return nil, nil
@@ -326,7 +348,7 @@ func parsePowerShellLine(line string, filePath string, lineNo int, declared map[
 	return nil, nil
 }
 
-func parseRequiresLine(requiresBody string, line string, filePath string, lineNo int, declared map[string]struct{}) ([]importBinding, []string) {
+func parseRequiresLine(requiresBody, line, filePath string, lineNo int, declared map[string]struct{}) ([]importBinding, []string) {
 	requiresBody = stripPowerShellInlineComment(requiresBody)
 	expr, hasModulesOption := extractRequiresModulesExpression(requiresBody)
 	if !hasModulesOption {
@@ -408,7 +430,7 @@ func parseRequiresModulesDependencies(expr string, declared map[string]struct{})
 	return dependencies, warnings
 }
 
-func newImportBinding(dependency string, module string, filePath string, lineNo int, line string, source string) importBinding {
+func newImportBinding(dependency, module, filePath string, lineNo int, line, source string) importBinding {
 	dependency = normalizeDependencyID(dependency)
 	if module == "" {
 		module = dependency

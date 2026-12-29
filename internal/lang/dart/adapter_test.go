@@ -180,6 +180,78 @@ void main() {
 	}
 }
 
+func TestDartAdapterDoesNotCountMultilineDirectiveDeclarationsAsUsage(t *testing.T) {
+	testCases := map[string]string{
+		"alias": `import 'package:http/http.dart'
+    as clientLib;
+
+void main() {}
+`,
+		"show": `import 'package:http/http.dart'
+    show Client;
+
+void main() {}
+`,
+		"conditional predicate with the same alias": `import 'package:http/http.dart' if (dart.library.io) 'src/io.dart' as io;
+
+void main() {}
+`,
+		"conditional predicate in another directive": `import 'package:http/http.dart'
+    as io;
+import 'src/default.dart'
+    if (dart.library.io) 'src/io.dart';
+
+void main() {}
+`,
+		"alias split after as": `import 'package:http/http.dart' deferred as
+    http;
+
+void main() {}
+`,
+		"show token in import URI": `import 'package:http/show/client.dart'
+    show client;
+
+void main() {}
+`,
+		"show entry after continuation": `import 'package:http/http.dart'
+    show Client,
+        Request;
+
+void main() {}
+`,
+		"show list stops at hidden symbols": `import 'package:http/http.dart'
+    show Client
+    hide Request;
+
+void main() {}
+`,
+		"alias before continuation comment": `import 'package:http/http.dart' as http
+    show Client; // http
+
+void main() {}
+`,
+	}
+
+	for name, source := range testCases {
+		t.Run(name, func(t *testing.T) {
+			repo := t.TempDir()
+			writeFile(t, filepath.Join(repo, pubspecYAMLName), appHTTPManifest)
+			writeFile(t, filepath.Join(repo, "lib", mainDartFileName), source)
+
+			depReport, err := NewAdapter().Analyse(context.Background(), language.Request{RepoPath: repo, Dependency: "http"})
+			if err != nil {
+				t.Fatalf("analyse multiline %s directive: %v", name, err)
+			}
+			if len(depReport.Dependencies) != 1 {
+				t.Fatalf(expectedOneDependencyReport, len(depReport.Dependencies))
+			}
+			if got := depReport.Dependencies[0].UsedExportsCount; got != 0 {
+				t.Fatalf("expected multiline %s declaration-only import usage to be zero, got %d", name, got)
+			}
+		})
+	}
+}
+
 func TestDartAdapterUndeclaredImportRisk(t *testing.T) {
 	repo := t.TempDir()
 	writeFile(t, filepath.Join(repo, pubspecYAMLName), appHTTPManifest)
@@ -579,7 +651,7 @@ func hasRecommendationCode(dep report.DependencyReport, code string) bool {
 	return false
 }
 
-func containsRecommendationMessage(dep report.DependencyReport, code string, needle string) bool {
+func containsRecommendationMessage(dep report.DependencyReport, code, needle string) bool {
 	for _, rec := range dep.Recommendations {
 		if rec.Code == code && strings.Contains(strings.ToLower(rec.Message), strings.ToLower(needle)) {
 			return true
@@ -588,7 +660,7 @@ func containsRecommendationMessage(dep report.DependencyReport, code string, nee
 	return false
 }
 
-func assertProvenanceSource(t *testing.T, dependencies []report.DependencyReport, name string, expected string) {
+func assertProvenanceSource(t *testing.T, dependencies []report.DependencyReport, name, expected string) {
 	t.Helper()
 	dep, ok := findDependency(dependencies, name)
 	if !ok {
@@ -646,7 +718,7 @@ func containsWarning(warnings []string, needle string) bool {
 	return false
 }
 
-func writeFile(t *testing.T, path string, content string) {
+func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	testutil.MustWriteFile(t, path, content)
 }

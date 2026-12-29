@@ -10,10 +10,12 @@ import (
 	"github.com/ben-ranford/lopper/internal/safeio"
 )
 
-func ReadYAMLUnderRepo[T any](repoPath, path string) (T, error) {
+// ReadYAMLUnderRepoLimit reads and parses a regular YAML file under repoPath.
+// maxBytes must be positive and bounds the file content before parsing.
+func ReadYAMLUnderRepoLimit[T any](repoPath, path string, maxBytes int64) (T, error) {
 	var value T
 
-	content, err := safeio.ReadFileUnder(repoPath, path)
+	content, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxBytes)
 	if err != nil {
 		return value, err
 	}

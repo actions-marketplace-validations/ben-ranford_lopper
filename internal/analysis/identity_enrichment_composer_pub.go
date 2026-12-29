@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"regexp"
@@ -20,6 +21,7 @@ const (
 	pubIdentityManifestYAMLName  = "pubspec.yaml"
 	pubIdentityManifestYMLName   = "pubspec.yml"
 	pubIdentityLockName          = "pubspec.lock"
+	maxPubIdentityYAMLBytes      = 1 * 1024 * 1024
 )
 
 var exactComposerVersionPattern = regexp.MustCompile(`(?i)^v?[0-9]+(?:\.[0-9]+){0,3}(?:[-_.]?(?:dev|alpha|a|beta|b|rc|patch|pl|p)[-_.]?[0-9]*)?(?:\+[0-9a-z]+(?:[-_.][0-9a-z]+)*)?$`)
@@ -74,11 +76,17 @@ type identityManifestPin struct {
 	source  string
 }
 
-func collectComposerIdentityEvidenceFromPaths(repoPath string, index identityIndex, paths []string, warnings *identityWarningCollector) {
+func collectComposerIdentityEvidenceFromPaths(ctx context.Context, repoPath string, index identityIndex, paths []string, warnings *identityWarningCollector) {
 	filesByDirectory := groupComposerIdentityFiles(paths)
 	for _, directory := range sortedIdentityMapKeys(filesByDirectory) {
+		if ctx.Err() != nil {
+			return
+		}
 		files := filesByDirectory[directory]
 		declared, pins := readComposerIdentityDeclarations(repoPath, files.manifestPath, warnings)
+		if ctx.Err() != nil {
+			return
+		}
 		resolved := collectComposerLockIdentityEvidence(repoPath, files.lockPath, declared, index, warnings)
 		for _, pin := range pins {
 			if _, ok := resolved[pin.name]; !ok {
@@ -113,7 +121,7 @@ func readComposerIdentityDeclarations(repoPath, path string, warnings *identityW
 	if path == "" {
 		return declared, nil
 	}
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityManifestBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return declared, nil
@@ -149,7 +157,7 @@ func collectComposerLockIdentityEvidence(repoPath, path string, declared map[str
 	if path == "" {
 		return resolved
 	}
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityLockBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return resolved
@@ -219,23 +227,35 @@ func addComposerIdentityEvidence(index identityIndex, name, version, status, sou
 	})
 }
 
-func collectPubIdentityEvidenceFromPaths(repoPath string, index identityIndex, paths []string, warnings *identityWarningCollector) {
+func collectPubIdentityEvidenceFromPaths(ctx context.Context, repoPath string, index identityIndex, paths []string, warnings *identityWarningCollector) {
 	filesByDirectory := groupPubIdentityFiles(paths)
 	for _, directory := range sortedIdentityMapKeys(filesByDirectory) {
-		files := filesByDirectory[directory]
-		declared := make(map[string]struct{})
-		pins := make([]identityManifestPin, 0)
-		for _, path := range files.manifestPaths {
-			manifestPins := readPubIdentityDeclarations(repoPath, path, declared, warnings)
-			pins = append(pins, manifestPins...)
+		if ctx.Err() != nil {
+			return
 		}
-		resolved, nonHosted := collectPubLockIdentityEvidence(repoPath, files.lockPath, declared, index, warnings)
-		for _, pin := range pins {
-			_, isResolved := resolved[pin.name]
-			_, isNonHosted := nonHosted[pin.name]
-			if !isResolved && !isNonHosted {
-				addPubIdentityEvidence(index, pin.name, pin.version, identityStatusDeclared, pin.source)
-			}
+		collectPubDirectoryIdentityEvidence(ctx, repoPath, index, filesByDirectory[directory], warnings)
+	}
+}
+
+func collectPubDirectoryIdentityEvidence(ctx context.Context, repoPath string, index identityIndex, files pubIdentityFiles, warnings *identityWarningCollector) {
+	declared := make(map[string]struct{})
+	pins := make([]identityManifestPin, 0)
+	for _, path := range files.manifestPaths {
+		if ctx.Err() != nil {
+			return
+		}
+		manifestPins := readPubIdentityDeclarations(repoPath, path, declared, warnings)
+		pins = append(pins, manifestPins...)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	resolved, nonHosted := collectPubLockIdentityEvidence(repoPath, files.lockPath, declared, index, warnings)
+	for _, pin := range pins {
+		_, isResolved := resolved[pin.name]
+		_, isNonHosted := nonHosted[pin.name]
+		if !isResolved && !isNonHosted {
+			addPubIdentityEvidence(index, pin.name, pin.version, identityStatusDeclared, pin.source)
 		}
 	}
 }
@@ -257,7 +277,7 @@ func groupPubIdentityFiles(paths []string) map[string]pubIdentityFiles {
 }
 
 func readPubIdentityDeclarations(repoPath, path string, declared map[string]struct{}, warnings *identityWarningCollector) []identityManifestPin {
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadFileUnderLimit(repoPath, path, maxPubIdentityYAMLBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return nil
@@ -295,7 +315,7 @@ func collectPubLockIdentityEvidence(repoPath, path string, declared map[string]s
 	if path == "" {
 		return resolved, nonHosted
 	}
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadFileUnderLimit(repoPath, path, maxPubIdentityYAMLBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return resolved, nonHosted

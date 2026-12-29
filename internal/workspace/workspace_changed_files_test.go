@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -104,6 +105,42 @@ func TestChangedFilesReturnsDiffFailureForSingleCommitRepoWhenStatusClean(t *tes
 	}
 	if len(changed) != 0 {
 		t.Fatalf("expected no changed file names after no-status fallback failure, got %#v", changed)
+	}
+}
+
+func TestChangedFilesInPathReportsNestedCommitAndWorktreeChanges(t *testing.T) {
+	repo := t.TempDir()
+	testutil.RunGit(t, repo, "init")
+	testutil.RunGit(t, repo, "config", "user.name", "Workspace Test")
+	testutil.RunGit(t, repo, "config", "user.email", "workspace-test@example.com")
+	packageDir := filepath.Join(repo, "packages", "api")
+	siblingDir := filepath.Join(repo, "packages", "api-client")
+	committed := filepath.Join(packageDir, "committed.go")
+	sibling := filepath.Join(siblingDir, "sibling.go")
+	mustWrite(t, committed, "package api\n")
+	mustWrite(t, sibling, "package client\n")
+	testutil.RunGit(t, repo, "add", ".")
+	testutil.RunGit(t, repo, "commit", "-m", "initial")
+
+	mustWrite(t, committed, "package api\n\nconst version = 2\n")
+	testutil.RunGit(t, repo, "commit", "-am", "update api")
+	mustWrite(t, filepath.Join(packageDir, "untracked.go"), "package api\n")
+
+	for _, test := range []struct {
+		name string
+		path string
+		want []string
+	}{
+		{"worktree root", repo, []string{"packages/api/committed.go", "packages/api/untracked.go"}},
+		{"nested directory", packageDir, []string{"committed.go", "untracked.go"}},
+		{"sibling with similar prefix", siblingDir, nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := ChangedFilesInPath(test.path)
+			if err != nil || !slices.Equal(got, test.want) {
+				t.Fatalf("ChangedFilesInPath(%q) = %v, %v; want %v", test.path, got, err, test.want)
+			}
+		})
 	}
 }
 
@@ -348,11 +385,11 @@ func TestRunGitReturnsStderrInError(t *testing.T) {
 		t.Skip("git binary not available")
 	}
 
-	_, err = runGit(gitPath, t.TempDir(), "hash-object", "--definitely-invalid-option")
+	_, err = runGit(gitPath, t.TempDir(), "status", "--porcelain")
 	if err == nil {
-		t.Fatalf("expected runGit to fail for invalid git option")
+		t.Fatalf("expected runGit to fail outside a repository")
 	}
-	if !strings.Contains(err.Error(), "option") {
+	if !strings.Contains(err.Error(), "not a git repository") {
 		t.Fatalf("expected stderr context in runGit error, got %v", err)
 	}
 }
@@ -434,14 +471,5 @@ func assertParsedPaths(t *testing.T, got, want []string, message string) {
 
 func gitOutput(t *testing.T, repo string, args ...string) string {
 	t.Helper()
-
-	gitPath, err := gitexec.ResolveBinaryPath()
-	if err != nil {
-		t.Fatalf("resolve git binary: %v", err)
-	}
-	output, err := runGit(gitPath, repo, args...)
-	if err != nil {
-		t.Fatalf("git %s: %v", strings.Join(args, " "), err)
-	}
-	return strings.TrimSpace(string(output))
+	return testutil.GitOutput(t, repo, args...)
 }

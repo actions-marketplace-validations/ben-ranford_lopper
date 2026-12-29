@@ -2,7 +2,7 @@ package jvm
 
 import (
 	"context"
-	"encoding/xml"
+	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -20,39 +20,7 @@ type dependencyDescriptor struct {
 	Artifact string
 }
 
-type pomProjectModel struct {
-	GroupID              string               `xml:"groupId"`
-	ArtifactID           string               `xml:"artifactId"`
-	Version              string               `xml:"version"`
-	Parent               pomParentModel       `xml:"parent"`
-	Properties           pomPropertiesModel   `xml:"properties"`
-	Dependencies         []pomDependencyModel `xml:"dependencies>dependency"`
-	DependencyManagement struct {
-		Dependencies []pomDependencyModel `xml:"dependencies>dependency"`
-	} `xml:"dependencyManagement"`
-}
-
-type pomParentModel struct {
-	GroupID string `xml:"groupId"`
-	Version string `xml:"version"`
-}
-
-type pomPropertiesModel struct {
-	Properties []pomPropertyModel `xml:",any"`
-}
-
-type pomPropertyModel struct {
-	XMLName xml.Name
-	Value   string `xml:",chardata"`
-}
-
-type pomDependencyModel struct {
-	GroupID    string `xml:"groupId"`
-	ArtifactID string `xml:"artifactId"`
-	Version    string `xml:"version"`
-	Type       string `xml:"type"`
-	Scope      string `xml:"scope"`
-}
+type pomDependencyModel = shared.POMDependency
 
 type pomDependencyKind int
 
@@ -72,8 +40,8 @@ func collectDeclaredDependencies(repoPath string) ([]dependencyDescriptor, map[s
 	return descriptors, prefixes, aliases, warnings
 }
 
-func collectDeclaredDependenciesWithinRoot(ctx context.Context, repoPath string, root safeio.Root) ([]dependencyDescriptor, map[string]string, map[string]string, []string, error) {
-	descriptors, warnings, err := collectBuildDescriptorsWithinRoot(ctx, repoPath, root)
+func collectDeclaredDependenciesWithinRoot(ctx context.Context, repoPath string, root safeio.Root, catalogs ...*mavenManifestCatalog) ([]dependencyDescriptor, map[string]string, map[string]string, []string, error) {
+	descriptors, warnings, err := collectBuildDescriptorsWithinRoot(ctx, repoPath, root, catalogs...)
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -84,40 +52,35 @@ func collectDeclaredDependenciesWithinRoot(ctx context.Context, repoPath string,
 
 func collectBuildDescriptors(repoPath string) ([]dependencyDescriptor, []string) {
 	catalogResolver, warnings := shared.LoadGradleCatalogResolver(repoPath)
-	buildParser := func(path, content string) ([]dependencyDescriptor, []string) {
-		switch strings.ToLower(filepath.Base(path)) {
-		case pomXMLName:
-			return parsePomDependencyContent(relativeBuildFilePath(repoPath, path), content)
-		case buildGradleName, buildGradleKTSName:
-			descriptors := parseGradleDependencyContent(path, content)
-			catalogDescriptors, catalogWarnings := catalogResolver.ParseDependencyReferences(path, content)
-			for _, descriptor := range catalogDescriptors {
-				descriptors = append(descriptors, dependencyDescriptor{
-					Name:     descriptor.Artifact,
-					Group:    descriptor.Group,
-					Artifact: descriptor.Artifact,
-				})
-			}
-			return dedupeAndSortDescriptors(descriptors), catalogWarnings
-		default:
-			return nil, nil
-		}
-	}
+	buildParser := buildDescriptorParser(repoPath, &catalogResolver)
 
 	descriptors, parseWarnings := parseBuildFilesWithWarnings(repoPath, buildParser, pomXMLName, buildGradleName, buildGradleKTSName)
 	warnings = append(warnings, parseWarnings...)
 	return descriptors, shared.DedupeWarnings(warnings)
 }
 
-func collectBuildDescriptorsWithinRoot(ctx context.Context, repoPath string, root safeio.Root) ([]dependencyDescriptor, []string, error) {
-	catalogResolver, warnings, err := shared.LoadGradleCatalogResolverWithinRoot(ctx, repoPath, root)
+func collectBuildDescriptorsWithinRoot(ctx context.Context, repoPath string, root safeio.Root, catalogs ...*mavenManifestCatalog) ([]dependencyDescriptor, []string, error) {
+	gradleBudget := shared.NewGradleDiscoveryBudget(repoPath)
+	catalogResolver, warnings, err := shared.LoadGradleCatalogResolverStrict(ctx, repoPath, root, gradleBudget)
 	if err != nil {
 		return nil, nil, err
 	}
-	buildParser := func(path, content string) ([]dependencyDescriptor, []string) {
+	buildParser := buildDescriptorParser(repoPath, &catalogResolver, catalogs...)
+
+	collector := buildFileWarningCollector{repoPath: repoPath, parser: buildParser, catalog: firstMavenCatalog(catalogs), names: []string{pomXMLName, buildGradleName, buildGradleKTSName}, seen: make(map[string]struct{}), gradle: &jvmGradleDiscovery{budget: gradleBudget, resolver: &catalogResolver}}
+	descriptors, parseWarnings, err := collectBuildFilesWithinRoot(ctx, repoPath, root, &collector)
+	if err != nil {
+		return nil, nil, err
+	}
+	warnings = append(warnings, parseWarnings...)
+	return descriptors, shared.DedupeWarnings(warnings), nil
+}
+
+func buildDescriptorParser(repoPath string, catalogResolver *shared.GradleCatalogResolver, catalogs ...*mavenManifestCatalog) func(string, string) ([]dependencyDescriptor, []string) {
+	return func(path, content string) ([]dependencyDescriptor, []string) {
 		switch strings.ToLower(filepath.Base(path)) {
 		case pomXMLName:
-			return parsePomDependencyContent(relativeBuildFilePath(repoPath, path), content)
+			return parsePomDependencyContentWithEvidence(relativeBuildFilePath(repoPath, path), content, firstMavenCatalog(catalogs))
 		case buildGradleName, buildGradleKTSName:
 			descriptors := parseGradleDependencyContent(path, content)
 			catalogDescriptors, catalogWarnings := catalogResolver.ParseDependencyReferences(path, content)
@@ -133,13 +96,6 @@ func collectBuildDescriptorsWithinRoot(ctx context.Context, repoPath string, roo
 			return nil, nil
 		}
 	}
-
-	descriptors, parseWarnings, err := parseBuildFilesWithWarningsWithinRoot(ctx, repoPath, root, buildParser, pomXMLName, buildGradleName, buildGradleKTSName)
-	if err != nil {
-		return nil, nil, err
-	}
-	warnings = append(warnings, parseWarnings...)
-	return descriptors, shared.DedupeWarnings(warnings), nil
 }
 
 func dedupeAndSortDescriptors(descriptors []dependencyDescriptor) []dependencyDescriptor {
@@ -175,17 +131,17 @@ func buildDescriptorLookups(descriptors []dependencyDescriptor) (map[string]stri
 	return prefixes, aliases
 }
 
-type lookupKeyStrategy func(group string, artifact string) ([]string, []string)
+type lookupKeyStrategy func(group, artifact string) ([]string, []string)
 
-func addGroupLookups(prefixes map[string]string, aliases map[string]string, name string, group string) {
+func addGroupLookups(prefixes, aliases map[string]string, name, group string) {
 	addLookupByStrategy(prefixes, aliases, name, group, "", groupLookupStrategy)
 }
 
-func addArtifactLookups(prefixes map[string]string, aliases map[string]string, name string, group string, artifact string) {
+func addArtifactLookups(prefixes, aliases map[string]string, name, group, artifact string) {
 	addLookupByStrategy(prefixes, aliases, name, group, artifact, artifactLookupStrategy)
 }
 
-func addLookupByStrategy(prefixes map[string]string, aliases map[string]string, name string, group string, artifact string, strategy lookupKeyStrategy) {
+func addLookupByStrategy(prefixes, aliases map[string]string, name, group, artifact string, strategy lookupKeyStrategy) {
 	prefixKeys, aliasKeys := strategy(group, artifact)
 	for _, key := range prefixKeys {
 		prefixes[key] = name
@@ -238,14 +194,28 @@ func parsePomDependenciesWithWarnings(repoPath string) ([]dependencyDescriptor, 
 }
 
 func parsePomDependencyContent(relativePath, content string) ([]dependencyDescriptor, []string) {
-	var project pomProjectModel
-	if err := xml.Unmarshal([]byte(content), &project); err != nil {
+	return parsePomDependencyContentWithEvidence(relativePath, content, nil)
+}
+func parsePomDependencyContentWithEvidence(relativePath, content string, catalog *mavenManifestCatalog) ([]dependencyDescriptor, []string) {
+	decode := shared.DecodePOM
+	if catalog != nil {
+		decode = catalog.decode
+	}
+	pom, err := decode([]byte(content))
+	stage := ""
+	if err != nil {
+		stage = "parse"
+	}
+	catalog.retain(relativePath, pom, stage, err)
+	if err != nil {
 		return nil, []string{fmt.Sprintf("unable to parse Maven POM %s: %v", relativePath, err)}
 	}
 
-	propertyMap := buildPomPropertyMap(project)
-	directDescriptors, directWarnings := parsePomDependencyList(project.Dependencies, propertyMap, pomDependencyDirect, relativePath)
-	managedDescriptors, managedWarnings := parsePomDependencyList(project.DependencyManagement.Dependencies, propertyMap, pomDependencyManaged, relativePath)
+	view := pom.InventoryPolicy()
+	propertyMap := view.Properties
+	budget := newPomExpansionBudget()
+	directDescriptors, directWarnings := parsePomDependencyList(view.Dependencies, propertyMap, pomDependencyDirect, relativePath, budget)
+	managedDescriptors, managedWarnings := parsePomDependencyList(view.ManagedDependencies, propertyMap, pomDependencyManaged, relativePath, budget)
 
 	descriptors := make([]dependencyDescriptor, 0, len(directDescriptors)+len(managedDescriptors))
 	descriptors = append(descriptors, directDescriptors...)
@@ -258,11 +228,14 @@ func parsePomDependencyContent(relativePath, content string) ([]dependencyDescri
 	return dedupeAndSortDescriptors(descriptors), shared.DedupeWarnings(warnings)
 }
 
-func parsePomDependencyList(dependencies []pomDependencyModel, propertyMap map[string]string, kind pomDependencyKind, relativePath string) ([]dependencyDescriptor, []string) {
+func parsePomDependencyList(dependencies []pomDependencyModel, propertyMap map[string]string, kind pomDependencyKind, relativePath string, budget *pomExpansionBudget) ([]dependencyDescriptor, []string) {
 	descriptors := make([]dependencyDescriptor, 0, len(dependencies))
 	warnings := make([]string, 0)
 	for _, dependency := range dependencies {
-		descriptor, warning := parsePomDependency(dependency, propertyMap, kind, relativePath)
+		if budget.exhausted {
+			break
+		}
+		descriptor, warning := parsePomDependencyWithBudget(dependency, propertyMap, kind, relativePath, budget)
 		if descriptor.Group != "" && descriptor.Artifact != "" {
 			descriptors = append(descriptors, descriptor)
 		}
@@ -270,12 +243,20 @@ func parsePomDependencyList(dependencies []pomDependencyModel, propertyMap map[s
 			warnings = append(warnings, warning)
 		}
 	}
+	if budget.exhausted && !budget.exhaustionWarningReported {
+		warnings = append(warnings, fmt.Sprintf("Maven dependency results may be incomplete because the property expansion budget was exhausted in %s", relativePath))
+		budget.exhaustionWarningReported = true
+	}
 	return descriptors, warnings
 }
 
 func parsePomDependency(dependency pomDependencyModel, propertyMap map[string]string, kind pomDependencyKind, relativePath string) (dependencyDescriptor, string) {
-	group, unresolvedGroup := resolvePomPropertyValue(dependency.GroupID, propertyMap)
-	artifact, unresolvedArtifact := resolvePomPropertyValue(dependency.ArtifactID, propertyMap)
+	return parsePomDependencyWithBudget(dependency, propertyMap, kind, relativePath, newPomExpansionBudget())
+}
+
+func parsePomDependencyWithBudget(dependency pomDependencyModel, propertyMap map[string]string, kind pomDependencyKind, relativePath string, budget *pomExpansionBudget) (dependencyDescriptor, string) {
+	group, unresolvedGroup := budget.resolve(dependency.GroupID, propertyMap)
+	artifact, unresolvedArtifact := budget.resolve(dependency.ArtifactID, propertyMap)
 	if unresolvedGroup || unresolvedArtifact || group == "" || artifact == "" {
 		return dependencyDescriptor{}, ""
 	}
@@ -289,7 +270,7 @@ func parsePomDependency(dependency pomDependencyModel, propertyMap map[string]st
 		return descriptor, ""
 	}
 
-	version, unresolvedVersion := resolvePomPropertyValue(dependency.Version, propertyMap)
+	version, unresolvedVersion := budget.resolve(dependency.Version, propertyMap)
 	if !isPomImportedBOM(dependency) {
 		if version == "" || unresolvedVersion {
 			return descriptor, fmt.Sprintf("unable to resolve managed Maven version for %s:%s in %s", group, artifact, relativePath)
@@ -308,66 +289,58 @@ func isPomImportedBOM(dependency pomDependencyModel) bool {
 		strings.EqualFold(strings.TrimSpace(dependency.Scope), "import")
 }
 
-func buildPomPropertyMap(project pomProjectModel) map[string]string {
-	properties := make(map[string]string)
-	for _, property := range project.Properties.Properties {
-		key := strings.TrimSpace(property.XMLName.Local)
-		value := strings.TrimSpace(property.Value)
-		if key == "" || value == "" {
-			continue
-		}
-		properties[key] = value
-	}
+const (
+	maxPomPropertyValueBytes = 64 * 1024
+	maxPomPropertyTokens     = 1024
+	maxPomExpansionBytes     = 8 * 1024 * 1024
+	maxPomExpansionTokens    = 128 * 1024
+)
 
-	groupID := strings.TrimSpace(project.GroupID)
-	if groupID == "" {
-		groupID = strings.TrimSpace(project.Parent.GroupID)
-	}
-	version := strings.TrimSpace(project.Version)
-	if version == "" {
-		version = strings.TrimSpace(project.Parent.Version)
-	}
-	artifactID := strings.TrimSpace(project.ArtifactID)
-
-	setPomPropertyValue(properties, "project.groupId", groupID)
-	setPomPropertyValue(properties, "pom.groupId", groupID)
-	setPomPropertyValue(properties, "groupId", groupID)
-
-	setPomPropertyValue(properties, "project.version", version)
-	setPomPropertyValue(properties, "pom.version", version)
-	setPomPropertyValue(properties, "version", version)
-
-	setPomPropertyValue(properties, "project.artifactId", artifactID)
-	setPomPropertyValue(properties, "pom.artifactId", artifactID)
-	setPomPropertyValue(properties, "artifactId", artifactID)
-
-	setPomPropertyValue(properties, "project.parent.groupId", strings.TrimSpace(project.Parent.GroupID))
-	setPomPropertyValue(properties, "project.parent.version", strings.TrimSpace(project.Parent.Version))
-	return properties
+type pomExpansionBudget struct {
+	bytesRemaining            int
+	tokensRemaining           int
+	exhausted                 bool
+	exhaustionWarningReported bool
 }
 
-func setPomPropertyValue(properties map[string]string, key, value string) {
-	key = strings.TrimSpace(key)
-	value = strings.TrimSpace(value)
-	if key == "" || value == "" {
-		return
-	}
-	properties[key] = value
+func newPomExpansionBudget() *pomExpansionBudget {
+	return &pomExpansionBudget{bytesRemaining: maxPomExpansionBytes, tokensRemaining: maxPomExpansionTokens}
 }
 
 func resolvePomPropertyValue(value string, properties map[string]string) (string, bool) {
+	return newPomExpansionBudget().resolve(value, properties)
+}
+
+func (b *pomExpansionBudget) resolve(value string, properties map[string]string) (string, bool) {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return "", false
 	}
 	unresolved := false
+	tokensRemaining := maxPomPropertyTokens
 	for iteration := 0; iteration < 8; iteration++ {
-		updated, replaced, missing := replacePomPropertyTokens(value, properties)
+		if b.bytesRemaining < maxPomPropertyValueBytes || b.tokensRemaining < maxPomPropertyTokens {
+			b.exhausted = true
+			return "", true
+		}
+		updated, replaced, missing, tokensUsed := replacePomPropertyTokens(value, properties, tokensRemaining)
+		// Charge failed attempts too: a rejected pass may have built a full value.
+		chargedBytes := len(updated)
+		if updated == "" && missing {
+			chargedBytes = maxPomPropertyValueBytes
+			tokensUsed = maxPomPropertyTokens
+		}
+		b.bytesRemaining -= chargedBytes
+		b.tokensRemaining -= tokensUsed
 		unresolved = unresolved || missing
+		if updated == "" && missing {
+			return "", true
+		}
+		value = updated
+		tokensRemaining -= tokensUsed
 		if !replaced {
 			break
 		}
-		value = updated
 	}
 	if pomPropertyTokenPattern.MatchString(value) {
 		unresolved = true
@@ -375,25 +348,153 @@ func resolvePomPropertyValue(value string, properties map[string]string) (string
 	return strings.TrimSpace(value), unresolved
 }
 
-func replacePomPropertyTokens(value string, properties map[string]string) (string, bool, bool) {
-	matches := pomPropertyTokenPattern.FindAllStringSubmatch(value, -1)
-	if len(matches) == 0 {
-		return value, false, false
+func replacePomPropertyTokens(value string, properties map[string]string, tokensRemaining int) (string, bool, bool, int) {
+	if len(value) > maxPomPropertyValueBytes {
+		return "", false, true, 0
 	}
+	// Keep literal coordinates out of the allocation-heavy expansion path.
+	if _, _, _, found := nextPomPropertyToken(value, 0); !found {
+		return value, false, false, 0
+	}
+	return replacePomPropertyTokensWithinBounds(value, properties, tokensRemaining)
+}
 
-	updated := value
-	replaced := false
-	unresolved := false
-	for _, match := range matches {
-		token, replacement, ok := pomPropertyReplacement(match, properties)
-		if !ok {
-			unresolved = unresolved || len(match) == 2
+func replacePomPropertyTokensWithinBounds(value string, properties map[string]string, tokensRemaining int) (string, bool, bool, int) {
+	var matches []string
+	for search := 0; search < len(value); {
+		start, end, next, found := nextPomPropertyToken(value, search)
+		if !found {
+			break
+		}
+		search = next
+		if end-start == 3 {
 			continue
 		}
-		updated = strings.ReplaceAll(updated, token, replacement)
-		replaced = true
+		if len(matches) == maxPomPropertyTokens {
+			return "", false, true, 0
+		}
+		matches = append(matches, value[start:end])
 	}
-	return updated, replaced, unresolved
+	stages := make([]pomTokenStage, len(matches))
+	for index, token := range matches {
+		stages[index] = pomTokenStage{token: token, index: index}
+	}
+	sort.Slice(stages, func(left, right int) bool {
+		if stages[left].token == stages[right].token {
+			return stages[left].index < stages[right].index
+		}
+		return stages[left].token < stages[right].token
+	})
+	positions := make(map[string]pomStageRange, len(stages))
+	for index, stage := range stages {
+		position := positions[stage.token]
+		if position.count == 0 {
+			position.start = index
+		}
+		position.count++
+		positions[stage.token] = position
+	}
+	expansion := pomPropertyExpansion{properties: properties, order: matches, stages: stages, positions: positions, tokensRemaining: tokensRemaining}
+	if !expansion.appendValue(value, 0) {
+		return "", false, true, 0
+	}
+	return expansion.updated.String(), expansion.tokensUsed != 0, expansion.unresolved, expansion.tokensUsed
+}
+
+func nextPomPropertyToken(value string, search int) (int, int, int, bool) {
+	open := strings.Index(value[search:], "${")
+	if open < 0 {
+		return 0, 0, 0, false
+	}
+	start := search + open
+	keyStart := start + 2
+	closingBrace := strings.IndexByte(value[keyStart:], '}')
+	if closingBrace < 0 {
+		return 0, 0, 0, false
+	}
+	end := keyStart + closingBrace + 1
+	return start, end, end, true
+}
+
+// Each original token schedules one global replacement. Introduced tokens can
+// participate only in later scheduled replacements, preserving Maven's ordered
+// passes without rebuilding the whole value for every token.
+type pomPropertyExpansion struct {
+	properties      map[string]string
+	order           []string
+	stages          []pomTokenStage
+	positions       map[string]pomStageRange
+	updated         strings.Builder
+	tokensRemaining int
+	tokensUsed      int
+	unresolved      bool
+}
+
+type pomTokenStage struct {
+	token string
+	index int
+}
+
+type pomStageRange struct {
+	start int
+	count int
+}
+
+func (e *pomPropertyExpansion) appendLiteral(value string) bool {
+	if len(value) > maxPomPropertyValueBytes-e.updated.Len() {
+		return false
+	}
+	e.updated.WriteString(value)
+	return true
+}
+
+func (e *pomPropertyExpansion) appendValue(value string, first int) bool {
+	for search := 0; search < len(value); {
+		start, end, next, found := nextPomPropertyToken(value, search)
+		if !found {
+			return e.appendLiteral(value[search:])
+		}
+		if !e.appendLiteral(value[search:start]) {
+			return false
+		}
+		token := value[start:end]
+		stage := e.nextStage(token, first)
+		if !e.appendToken(token, stage) {
+			return false
+		}
+		search = next
+	}
+	return true
+}
+
+func (e *pomPropertyExpansion) nextStage(token string, first int) int {
+	position, ok := e.positions[token]
+	if !ok {
+		return len(e.order)
+	}
+	start := position.start
+	end := start + position.count
+	index := sort.Search(position.count, func(offset int) bool { return e.stages[start+offset].index >= first })
+	if start+index == end {
+		return len(e.order)
+	}
+	return e.stages[start+index].index
+}
+
+func (e *pomPropertyExpansion) appendToken(token string, stage int) bool {
+	if stage == len(e.order) {
+		return e.appendLiteral(token)
+	}
+	replacement, ok := pomPropertyValue(token[2:len(token)-1], e.properties)
+	if !ok {
+		e.unresolved = true
+		return e.appendLiteral(token)
+	}
+	if e.tokensUsed == e.tokensRemaining || len(replacement) > maxPomPropertyValueBytes {
+		return false
+	}
+	e.tokensUsed++
+	return e.appendValue(replacement, stage+1)
 }
 
 func pomPropertyReplacement(match []string, properties map[string]string) (string, string, bool) {
@@ -402,16 +503,25 @@ func pomPropertyReplacement(match []string, properties map[string]string) (strin
 	}
 
 	key := strings.TrimSpace(match[1])
-	replacement, ok := properties[key]
+	replacement, ok := pomPropertyValue(key, properties)
 	if !ok {
 		return match[0], "", false
+	}
+	return match[0], replacement, true
+}
+
+func pomPropertyValue(key string, properties map[string]string) (string, bool) {
+	key = strings.TrimSpace(key)
+	replacement, ok := properties[key]
+	if !ok {
+		return "", false
 	}
 
 	replacement = strings.TrimSpace(replacement)
 	if replacement == "" {
-		return match[0], "", false
+		return "", false
 	}
-	return match[0], replacement, true
+	return replacement, true
 }
 
 func parseGradleDependencies(repoPath string) []dependencyDescriptor {
@@ -471,7 +581,7 @@ func parseDependencyDescriptorsFromMatches(matches [][]string) []dependencyDescr
 	return descriptors
 }
 
-func parseBuildFiles(repoPath string, primaryName string, parser func(content string) []dependencyDescriptor, additionalNames ...string) []dependencyDescriptor {
+func parseBuildFiles(repoPath, primaryName string, parser func(content string) []dependencyDescriptor, additionalNames ...string) []dependencyDescriptor {
 	names := append([]string{primaryName}, additionalNames...)
 	descriptors := make([]dependencyDescriptor, 0)
 	seen := make(map[string]struct{})
@@ -503,24 +613,39 @@ func parseBuildFilesWithWarnings(repoPath string, parser func(path, content stri
 }
 
 func parseBuildFilesWithWarningsWithinRoot(ctx context.Context, repoPath string, root safeio.Root, parser func(path, content string) ([]dependencyDescriptor, []string), names ...string) ([]dependencyDescriptor, []string, error) {
+	return parseBuildFilesWithMavenEvidenceWithinRoot(ctx, repoPath, root, parser, nil, names...)
+}
+func parseBuildFilesWithMavenEvidenceWithinRoot(ctx context.Context, repoPath string, root safeio.Root, parser func(path, content string) ([]dependencyDescriptor, []string), catalog *mavenManifestCatalog, names ...string) ([]dependencyDescriptor, []string, error) {
 	collector := buildFileWarningCollector{
 		repoPath: repoPath,
+		catalog:  catalog,
 		parser:   parser,
 		names:    names,
 		seen:     make(map[string]struct{}),
 	}
+	return collectBuildFilesWithinRoot(ctx, repoPath, root, &collector)
+}
+
+func collectBuildFilesWithinRoot(ctx context.Context, repoPath string, root safeio.Root, collector *buildFileWarningCollector) ([]dependencyDescriptor, []string, error) {
 	budget := shared.RootedWalkBudget{
 		MaxTraversalEntries: maxJVMBuildTraversalEntries,
 		MaxFiles:            maxJVMBuildFiles,
 		MaxWorkItems:        maxJVMBuildWorkItems,
 		CountCandidate: func(path string, entry fs.DirEntry) bool {
-			return matchesBuildFile(strings.ToLower(entry.Name()), names)
+			return matchesBuildFile(strings.ToLower(entry.Name()), collector.names)
 		},
 	}
 	err := shared.WalkRepoFilesWithinRootPinned(ctx, repoPath, root, budget, shouldSkipDir, func(file shared.RootedWalkFile) error {
-		return collector.visitWithinRoot(file.Parent, file.Leaf, file.Path, file.Entry)
+		visitErr := collector.visitWithinRootContext(ctx, file.Parent, file.Leaf, file.Path, file.Entry)
+		if collector.catalog != nil && collector.catalog.err != nil {
+			return errors.Join(visitErr, collector.catalog.err)
+		}
+		return visitErr
 	})
 	if err != nil {
+		if collector.gradle != nil {
+			return nil, nil, shared.GradleDiscoveryWalkFailure(repoPath, budget, err)
+		}
 		if warning, limited := shared.RootedWalkBudgetWarning("JVM build file scan", budget, err); limited {
 			collector.warnings = append(collector.warnings, warning)
 		} else {
@@ -530,7 +655,7 @@ func parseBuildFilesWithWarningsWithinRoot(ctx context.Context, repoPath string,
 	return collector.descriptors, shared.DedupeWarnings(collector.warnings), nil
 }
 
-func parseBuildFileEntry(repoPath string, path string, entry fs.DirEntry, names []string, parser func(content string) []dependencyDescriptor, seen map[string]struct{}, descriptors *[]dependencyDescriptor) error {
+func parseBuildFileEntry(repoPath, path string, entry fs.DirEntry, names []string, parser func(content string) []dependencyDescriptor, seen map[string]struct{}, descriptors *[]dependencyDescriptor) error {
 	if entry.IsDir() {
 		if shouldSkipDir(entry.Name()) {
 			return filepath.SkipDir
@@ -542,7 +667,7 @@ func parseBuildFileEntry(repoPath string, path string, entry fs.DirEntry, names 
 		return nil
 	}
 
-	content, err := safeio.ReadFileUnderLimit(repoPath, path, maxScannableJVMBuildFile)
+	content, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxScannableJVMBuildFile)
 	if err != nil {
 		return nil
 	}
@@ -558,6 +683,8 @@ func parseBuildFileEntry(repoPath string, path string, entry fs.DirEntry, names 
 }
 
 type buildFileWarningCollector struct {
+	gradle      *jvmGradleDiscovery
+	catalog     *mavenManifestCatalog
 	repoPath    string
 	parser      func(path, content string) ([]dependencyDescriptor, []string)
 	names       []string
@@ -579,7 +706,7 @@ func (c *buildFileWarningCollector) visit(path string, entry fs.DirEntry, err er
 	if !matchesBuildFile(strings.ToLower(entry.Name()), c.names) {
 		return nil
 	}
-	content, readErr := safeio.ReadFileUnderLimit(c.repoPath, path, maxScannableJVMBuildFile)
+	content, readErr := safeio.ReadRegularFileUnderLimit(c.repoPath, path, maxScannableJVMBuildFile)
 	if readErr != nil {
 		c.warnings = append(c.warnings, formatBuildFileReadWarning(c.repoPath, path, readErr))
 		return nil
@@ -598,11 +725,27 @@ func (c *buildFileWarningCollector) visit(path string, entry fs.DirEntry, err er
 }
 
 func (c *buildFileWarningCollector) visitWithinRoot(parent safeio.Root, leaf, path string, entry fs.DirEntry) error {
+	return c.visitWithinRootContext(context.Background(), parent, leaf, path, entry)
+}
+func (c *buildFileWarningCollector) visitWithinRootContext(ctx context.Context, parent safeio.Root, leaf, path string, entry fs.DirEntry) error {
 	if !matchesBuildFile(strings.ToLower(entry.Name()), c.names) {
 		return nil
 	}
-	content, readErr := safeio.ReadFileWithinRootLimit(parent, leaf, maxScannableJVMBuildFile)
+	if c.gradle != nil && !strings.EqualFold(entry.Name(), pomXMLName) {
+		entryType := entry.Type()
+		if entryType.IsRegular() || entryType&fs.ModeType == 0 {
+			return c.visitGradleWithinRoot(ctx, parent, leaf, path)
+		}
+		readErr := error(fs.ErrInvalid)
+		if entryType&fs.ModeSymlink != 0 {
+			readErr = fmt.Errorf("%w: %s", safeio.ErrTargetPathSymlink, leaf)
+		}
+		c.warnings = append(c.warnings, formatBuildFileReadWarning(c.repoPath, path, readErr))
+		return nil
+	}
+	content, readErr := safeio.ReadRegularFileWithinRootLimit(parent, leaf, maxScannableJVMBuildFile)
 	if readErr != nil {
+		c.catalog.readFailure(c.repoPath, path, readErr)
 		if !isPureJVMBuildFileReadWarning(readErr) {
 			return readErr
 		}
@@ -638,7 +781,7 @@ func readJVMBuildFileWithinRoot(root safeio.Root, repoPath, path string) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	return safeio.ReadFileWithinRootLimit(root, relativePath, maxScannableJVMBuildFile)
+	return safeio.ReadRegularFileWithinRootLimit(root, relativePath, maxScannableJVMBuildFile)
 }
 
 func formatBuildFileReadWarning(repoPath, path string, err error) string {

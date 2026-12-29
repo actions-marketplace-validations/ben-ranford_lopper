@@ -9,7 +9,7 @@ if [ "${GO+x}" != x ]; then
 fi
 : "${GO_BIN:=}"
 if [ "${GO_TOOLCHAIN+x}" != x ]; then
-	GO_TOOLCHAIN="go1.27.1"
+	GO_TOOLCHAIN="go1.27.5"
 fi
 if [ "${BENCH_COUNT+x}" != x ]; then
 	BENCH_COUNT="3"
@@ -56,14 +56,14 @@ requested_base_ref="$MEMORY_BENCH_BASE";
 base_ref="$requested_base_ref";
 requested_go_bin="$GO_BIN";
 requested_go_toolchain="$GO_TOOLCHAIN";
+report_prepared=0;
 for artifact_destination in "$BENCH_BASE_OUTPUT" "$BENCH_HEAD_OUTPUT" "$MEMORY_BENCH_SUMMARY" "$MEMORY_BENCH_STATUS"; do
 	if [ -z "$artifact_destination" ]; then
 		printf "Memory benchmark gate invalid: benchmark artifact destinations must not be empty.\n" >&2;
 		exit 2;
 	fi;
 done
-# shellcheck disable=SC2046 # Each dirname is a single, intentionally unquoted path argument.
-mkdir -p $(dirname "$BENCH_BASE_OUTPUT") $(dirname "$BENCH_HEAD_OUTPUT") $(dirname "$MEMORY_BENCH_SUMMARY") $(dirname "$MEMORY_BENCH_STATUS");
+mkdir -p "$(dirname "$BENCH_BASE_OUTPUT")" "$(dirname "$BENCH_HEAD_OUTPUT")" "$(dirname "$MEMORY_BENCH_SUMMARY")" "$(dirname "$MEMORY_BENCH_STATUS")";
 write_memory_bench_status() {
 	status_code="$1";
 	printf "%s\n" "$status_code" > "$MEMORY_BENCH_STATUS";
@@ -104,11 +104,10 @@ run_configured_go_env() {
 		configured_go="$1"
 		# GO is a trusted Make command fragment. Parse it in a child shell so quoted
 		# executable paths and wrapper arguments survive the environment boundary.
-		# shellcheck disable=SC2086 # The configured command intentionally retains shell quoting.
 		eval "set -- $configured_go"
-		while [ "$#" -gt 0 ]; do
-			case "$1" in
-				[A-Za-z_]=*|[A-Za-z_][A-Za-z0-9_]*=*) export "$1"; shift ;;
+		for go_arg do
+			case "$go_arg" in
+				[A-Za-z_]=*|[A-Za-z_][A-Za-z0-9_]*=*) export "$go_arg"; shift ;;
 				*) break ;;
 			esac
 		done
@@ -235,6 +234,10 @@ validate_go_toolchain() {
 	fi;
 };
 run_validated_go() {
+	if [ "${report_prepared:-0}" = "1" ]; then
+		report_transition_go "$@";
+		return;
+	fi;
 	phase="$1";
 	shift;
 	validate_go_toolchain "$phase";
@@ -266,41 +269,56 @@ benchmark_harness_append_file() {
 	fingerprint_kind="$1";
 	fingerprint_file="$2";
 	fingerprint_hash="$3";
-	if [ -z "$fingerprint_hash" ]; then
-		if ! fingerprint_hash=$(git hash-object -- "$fingerprint_dir/$fingerprint_file" 2>/dev/null); then
-			return 1;
-		fi;
+	if [ -z "$fingerprint_hash" ] && ! fingerprint_hash=$(git hash-object -- "$fingerprint_dir/$fingerprint_file" 2>/dev/null); then
+		return 1;
 	fi;
 	printf "%s\t%s\t%s\n" "$fingerprint_kind" "$fingerprint_file" "$fingerprint_hash" >> "$fingerprint_manifest_tmp";
 };
+cleanup_harness_fingerprint() {
+	rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp" "$fingerprint_kind_files_tmp" "$fingerprint_manifest_tmp" "$fingerprint_metadata_tmp" "$fingerprint_envelope_tmp" "$fingerprint_validated_tmp";
+	rmdir "$fingerprint_tmp_dir";
+};
 benchmark_harness_fingerprint() {
 	fingerprint_pkg="$1";
-	fingerprint_go_files_tmp=$(mktemp) || return 1;
-	fingerprint_files_tmp=$(mktemp) || { rm -f "$fingerprint_go_files_tmp"; return 1; };
-	fingerprint_kind_files_tmp=$(mktemp) || { rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp"; return 1; };
-	fingerprint_manifest_tmp=$(mktemp) || { rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp" "$fingerprint_kind_files_tmp"; return 1; };
+	fingerprint_tmp_dir=$(mktemp -d) || return 1;
+	fingerprint_go_files_tmp="$fingerprint_tmp_dir/go-files";
+	fingerprint_files_tmp="$fingerprint_tmp_dir/rows";
+	fingerprint_kind_files_tmp="$fingerprint_tmp_dir/kind-files";
+	fingerprint_manifest_tmp="$fingerprint_tmp_dir/manifest";
+	fingerprint_metadata_tmp="$fingerprint_tmp_dir/normal.json";
+	fingerprint_envelope_tmp="$fingerprint_tmp_dir/envelope";
+	fingerprint_validated_tmp="$fingerprint_tmp_dir/validated";
+	if ! GOFLAGS=-buildvcs=false run_validated_go "benchmark normal package metadata for '$fingerprint_pkg'" list -json "$fingerprint_pkg" > "$fingerprint_metadata_tmp"; then
+		cleanup_harness_fingerprint;
+		return 1;
+	fi;
+	if ! fingerprint_import_path=$(GOFLAGS=-buildvcs=false run_validated_go "benchmark package identity for '$fingerprint_pkg'" list -f '{{.ImportPath}}' "$fingerprint_pkg"); then
+		cleanup_harness_fingerprint;
+		return 1;
+	fi;
 	if ! fingerprint_dir=$(GOFLAGS=-buildvcs=false run_validated_go "benchmark harness directory resolution for '$fingerprint_pkg'" list -f '{{.Dir}}' "$fingerprint_pkg" 2>/dev/null); then
-		rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp" "$fingerprint_kind_files_tmp" "$fingerprint_manifest_tmp";
+		cleanup_harness_fingerprint;
 		return 1;
 	fi;
 	if ! GOFLAGS=-buildvcs=false run_validated_go "benchmark harness file resolution for '$fingerprint_pkg'" list -test -f '{{range .TestGoFiles}}{{printf "test\t%s\n" .}}{{end}}{{range .XTestGoFiles}}{{printf "xtest\t%s\n" .}}{{end}}' "$fingerprint_pkg" > "$fingerprint_go_files_tmp" 2>/dev/null; then
-		rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp" "$fingerprint_kind_files_tmp" "$fingerprint_manifest_tmp";
+		cleanup_harness_fingerprint;
 		return 1;
 	fi;
 	if ! LC_ALL=C sort -u -o "$fingerprint_go_files_tmp" "$fingerprint_go_files_tmp"; then
-		rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp" "$fingerprint_kind_files_tmp" "$fingerprint_manifest_tmp";
+		cleanup_harness_fingerprint;
 		return 1;
 	fi;
 	: > "$fingerprint_files_tmp";
 	for fingerprint_kind in test xtest; do
 		awk -F "$(printf '\t')" -v kind="$fingerprint_kind" '$1 == kind { print $2 }' "$fingerprint_go_files_tmp" > "$fingerprint_kind_files_tmp";
-		if ! "$benchmark_harness_selector_bin" "$fingerprint_dir" "$fingerprint_kind" < "$fingerprint_kind_files_tmp" >> "$fingerprint_files_tmp"; then
-			rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp" "$fingerprint_kind_files_tmp" "$fingerprint_manifest_tmp";
+		if ! "$benchmark_harness_selector_bin" "$fingerprint_dir" "$fingerprint_kind" "$fingerprint_metadata_tmp" "$fingerprint_import_path" < "$fingerprint_kind_files_tmp" > "$fingerprint_envelope_tmp" || ! "$benchmark_harness_selector_bin" validate "$fingerprint_kind" < "$fingerprint_envelope_tmp" > "$fingerprint_validated_tmp"; then
+			cleanup_harness_fingerprint;
 			return 1;
 		fi;
+		cat "$fingerprint_validated_tmp" >> "$fingerprint_files_tmp" || { cleanup_harness_fingerprint; return 1; };
 	done;
 	if ! LC_ALL=C sort -u -o "$fingerprint_files_tmp" "$fingerprint_files_tmp"; then
-		rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp" "$fingerprint_kind_files_tmp" "$fingerprint_manifest_tmp";
+		cleanup_harness_fingerprint;
 		return 1;
 	fi;
 	: > "$fingerprint_manifest_tmp";
@@ -308,9 +326,9 @@ benchmark_harness_fingerprint() {
 	while IFS=$(printf '\t') read -r fingerprint_kind fingerprint_file fingerprint_hash; do
 		[ -n "$fingerprint_file" ] || continue;
 		case "$fingerprint_kind" in
-			test|xtest) ;;
+			test|xtest|test-init|xtest-init) ;;
 			test-embed|xtest-embed) ;;
-			*) continue ;;
+			*) cleanup_harness_fingerprint; return 1 ;;
 		esac;
 		if ! benchmark_harness_append_file "$fingerprint_kind" "$fingerprint_file" "$fingerprint_hash"; then
 			fingerprint_failed=1;
@@ -319,25 +337,148 @@ benchmark_harness_fingerprint() {
 	done < "$fingerprint_files_tmp";
 	LC_ALL=C sort -u -o "$fingerprint_manifest_tmp" "$fingerprint_manifest_tmp" || fingerprint_failed=1;
 	if [ "$fingerprint_failed" -ne 0 ] || ! fingerprint_value=$(git hash-object -- "$fingerprint_manifest_tmp" 2>/dev/null); then
-		rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp" "$fingerprint_kind_files_tmp" "$fingerprint_manifest_tmp";
+		cleanup_harness_fingerprint;
 		return 1;
 	fi;
-	rm -f "$fingerprint_go_files_tmp" "$fingerprint_files_tmp" "$fingerprint_kind_files_tmp" "$fingerprint_manifest_tmp";
+	cleanup_harness_fingerprint;
 	printf "git-hash-object:%s\n" "$fingerprint_value";
 };
 format_benchmark_definition() {
 	invocation_pkg="$1";
 	invocation_selection="$2";
 	invocation_fingerprint="$3";
-	printf "package=%s selection=%s -run '^$' GO_TEST_LDFLAGS_ARGS=%s flags=-benchmem -count=%s -benchtime=%s harness-files=benchmark-test-go-files,benchmark-test-embed-files harness-fingerprint=%s invocation=GOFLAGS=-buildvcs=false GOTOOLCHAIN=%s %s test %s -run '^$' -bench '%s' -benchmem -count=%s -benchtime=%s '%s'" "$invocation_pkg" "$invocation_selection" "$GO_TEST_LDFLAGS_ARGS" "$BENCH_COUNT" "$BENCH_TIME" "$invocation_fingerprint" "$requested_go_toolchain" "$go_bin_path" "$GO_TEST_LDFLAGS_ARGS" "$invocation_selection" "$BENCH_COUNT" "$BENCH_TIME" "$invocation_pkg";
+	invocation_goflags="-buildvcs=false";
+	invocation_toolchain="$requested_go_toolchain";
+	if [ "$report_prepared" = "1" ]; then
+		invocation_goflags="'-buildvcs=false -mod=readonly'";
+		invocation_toolchain="local";
+	fi;
+	printf "package=%s selection=%s -run '^$' GO_TEST_LDFLAGS_ARGS=%s flags=-benchmem -count=%s -benchtime=%s harness-files=benchmark-test-go-files,benchmark-test-embed-files harness-fingerprint=%s invocation=GOFLAGS=%s GOTOOLCHAIN=%s %s test %s -run '^$' -bench '%s' -benchmem -count=%s -benchtime=%s '%s'" "$invocation_pkg" "$invocation_selection" "$GO_TEST_LDFLAGS_ARGS" "$BENCH_COUNT" "$BENCH_TIME" "$invocation_fingerprint" "$invocation_goflags" "$invocation_toolchain" "$go_bin_path" "$GO_TEST_LDFLAGS_ARGS" "$invocation_selection" "$BENCH_COUNT" "$BENCH_TIME" "$invocation_pkg";
 };
+report_transition_go() {
+	phase="$1";
+	shift;
+	validate_go_toolchain "$phase";
+	env -i PATH=/usr/bin:/bin HOME="$bench_dir/home" GOCACHE="$bench_dir/go-cache" GOMODCACHE="$bench_dir/module-cache" \
+		GOOS=linux GOARCH=amd64 CGO_ENABLED=1 GOENV=off GOWORK=off GOTOOLCHAIN=local \
+		GOFLAGS='-buildvcs=false -mod=readonly' GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org \
+		CC=/usr/bin/gcc CXX=/usr/bin/g++ GODEBUG= GOLEAK= LC_ALL=C TZ=UTC "$go_bin_path" "$@";
+};
+report_transition_go_profile() {
+	report_transition_go "report benchmark Go configuration" env -json \
+		GOVERSION GOOS GOARCH GOHOSTOS GOHOSTARCH GOAMD64 CGO_ENABLED GOENV GOWORK GOEXPERIMENT GOFLAGS GOTOOLCHAIN GOTOOLDIR;
+};
+prefetch_reviewed_report_modules() (
+	cd "$base_tree" &&
+		report_transition_go "reviewed base module download" mod download &&
+		report_transition_go "reviewed base module verification" mod verify &&
+		report_git diff --no-ext-diff --quiet "$base_commit" -- go.mod go.sum
+);
+report_transition_godebug() {
+	report_transition_go "report benchmark GODEBUG defaults" list -test \
+		-f '{{if eq .ImportPath "github.com/ben-ranford/lopper/internal/report.test"}}found:{{.DefaultGODEBUG}}{{end}}' \
+		"github.com/ben-ranford/lopper/internal/report";
+};
+protected_report_base() {
+	report_ref=$(report_git -C / -c http.lowSpeedLimit=1 -c http.lowSpeedTime=15 ls-remote --exit-code \
+		https://github.com/ben-ranford/lopper.git refs/heads/main) || return 1;
+	[ "$report_ref" = "$(printf '%s\trefs/heads/main' "$base_commit")" ];
+};
+report_git() {
+	env -i PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_GRAFT_FILE=/dev/null \
+		GIT_NO_REPLACE_OBJECTS=1 GIT_TERMINAL_PROMPT=0 /usr/bin/git "$@";
+};
+report_transition_head() {
+	report_checkout=$(report_git rev-parse --verify HEAD) || return 1;
+	if [ "$report_checkout" != "${PR_HEAD_SHA:-}" ]; then
+		report_parents=$(report_git show -s --format=%P "$report_checkout") || return 1;
+		[ "$report_parents" = "$base_commit ${PR_HEAD_SHA:-}" ] || return 1;
+		report_checkout_tree=$(report_git rev-parse --verify "$report_checkout^{tree}") || return 1;
+		report_head_tree=$(report_git rev-parse --verify "$report_checkout^2^{tree}") || return 1;
+		[ "$report_checkout_tree" = "$report_head_tree" ] || return 1;
+	fi;
+	printf '%s\n' "$report_checkout";
+};
+prepare_reviewed_report() {
+	[ "${GITHUB_REPOSITORY:-}" = "ben-ranford/lopper" ] || return 1;
+	[ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] || return 1;
+	[ "${BASE_REF:-}" = "main" ] && [ -z "${ACT:-}" ] || return 1;
+	[ "$MEMORY_BENCH_PACKAGES" = "./internal/lang/shared ./internal/report" ] || return 1;
+	[ "$MEMORY_BENCH_MAX_BYTES_PCT" = "15" ] && [ "$MEMORY_BENCH_MAX_ALLOCS_PCT" = "10" ] || return 1;
+	report_git cat-file -e "$base_commit:.github/benchmark-transition.json" 2>/dev/null || return 1;
+	protected_report_base || return 1;
+	if report_git config --local --get-regexp '^filter\.' >/dev/null 2>&1; then
+		return 1;
+	fi;
+	report_head=$(report_transition_head) || return 1;
+	report_verifier="$bench_dir/benchmark-transition.py";
+	report_git cat-file blob "$base_commit:scripts/benchmark_transition.py" > "$report_verifier" || return 1;
+	PATH=/usr/bin:/bin /usr/bin/python3 -I -B "$report_verifier" verify \
+		"$base_commit" "$report_head" --require-qualification >/dev/null;
+};
+admit_reviewed_report() (
+	report_package="$1";
+	report_selection="$2";
+	report_base_harness="$3";
+	report_head_harness="$4";
+	[ "$report_prepared" = "1" ] || return 1;
+	[ "$report_package" = "github.com/ben-ranford/lopper/internal/report" ] || return 1;
+	protected_report_base || return 1;
+	report_base_profile=$(cd "$base_tree" && report_transition_go_profile) || return 1;
+	report_head_profile=$(cd "$head_tree" && report_transition_go_profile) || return 1;
+	report_base_debug=$(cd "$base_tree" && report_transition_godebug) || return 1;
+	report_head_debug=$(cd "$head_tree" && report_transition_godebug) || return 1;
+	report_base_debug=$(printf '%s\n' "$report_base_debug" | sed -n '/^found:/p');
+	report_head_debug=$(printf '%s\n' "$report_head_debug" | sed -n '/^found:/p');
+	case "$report_base_debug:$report_head_debug" in
+		found:*:found:*) ;;
+		*) return 1 ;;
+	esac;
+	PATH=/usr/bin:/bin /usr/bin/python3 -I -B "$report_verifier" report-inputs "$base_commit" "$report_head" --admit \
+		--package "$report_package" --selection "$report_selection" --count "$BENCH_COUNT" --duration "$BENCH_TIME" \
+		--base-harness "$report_base_harness" --head-harness "$report_head_harness" \
+		--linker-flags="$GO_TEST_LDFLAGS" --base-godebug="${report_base_debug#found:}" \
+		--head-godebug="${report_head_debug#found:}" --base-go-profile "$report_base_profile" \
+		--head-go-profile "$report_head_profile" --go-bin "$go_bin_path" \
+		--runner-image "${ImageOS:-}" --runner-image-version "${ImageVersion:-}";
+);
 if ! base_commit=$(git rev-parse --verify -q --end-of-options "$base_ref^{commit}"); then
 	echo "Memory benchmark base ref '$base_ref' is missing or invalid; failing closed.";
 	fail_invalid_memory_gate "base benchmark input could not be read: requested base ref '$base_ref' is missing or invalid.";
 fi;
+pending_merge_head_matches_base() {
+	candidate_base_commit="$1";
+	if ! merge_head_path=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null); then
+		return 1;
+	fi;
+	if [ ! -f "$merge_head_path" ]; then
+		return 1;
+	fi;
+	if ! merge_head_line_count=$(wc -l < "$merge_head_path" | tr -d '[:space:]'); then
+		return 1;
+	fi;
+	if [ "$merge_head_line_count" != "1" ]; then
+		return 1;
+	fi;
+	pending_merge_head=$(cat "$merge_head_path") || return 1;
+	if [ -z "$pending_merge_head" ]; then
+		return 1;
+	fi;
+	if ! pending_merge_commit=$(git rev-parse --verify -q --end-of-options "$pending_merge_head^{commit}"); then
+		return 1;
+	fi;
+	if [ "$pending_merge_head" != "$pending_merge_commit" ]; then
+		return 1;
+	fi;
+	[ "$candidate_base_commit" = "$pending_merge_commit" ];
+};
 if ! git merge-base --is-ancestor "$base_commit" HEAD >/dev/null 2>&1; then
-	echo "Memory benchmark base ref '$base_ref' is not an ancestor of HEAD; failing closed.";
-	fail_invalid_memory_gate "base benchmark input could not be read: requested base ref '$base_ref' is not an ancestor of HEAD.";
+	if pending_merge_head_matches_base "$base_commit"; then
+		echo "Memory benchmark base ref '$base_ref' matches the pending merge head $base_commit; accepting the in-progress merge comparison.";
+	else
+		echo "Memory benchmark base ref '$base_ref' is not an ancestor of HEAD; failing closed.";
+		fail_invalid_memory_gate "base benchmark input could not be read: requested base ref '$base_ref' is not an ancestor of HEAD.";
+	fi;
 fi;
 base_ref="$base_commit";
 bench_dir=$(mktemp -d);
@@ -346,9 +487,36 @@ base_output_tmp=$(mktemp);
 head_output_tmp=$(mktemp);
 bench_packages_tmp=$(mktemp);
 bench_definitions_tmp=$(mktemp);
-# shellcheck disable=SC2317,SC2329 # cleanup is invoked by trap.
-cleanup() { (unset GIT_INDEX_FILE; git worktree remove --force "$base_tree" >/dev/null 2>&1 || true); rm -rf "$bench_dir"; rm -f "$base_output_tmp" "$head_output_tmp" "$bench_packages_tmp" "$bench_definitions_tmp"; };
-trap cleanup EXIT INT TERM;
+base_definitions_tmp="$bench_dir/base-definitions.tsv";
+bench_cleanup_failed=0;
+trap '
+	set -- "$?";
+	trap - EXIT INT TERM;
+	(unset GIT_INDEX_FILE; git worktree remove --force "$base_tree" >/dev/null 2>&1 || true; git worktree remove --force "$bench_dir/head" >/dev/null 2>&1 || true);
+	# Go makes downloaded module directories read-only. Only reopen directories
+	# in the private cache after both source trees have finished using it.
+	if [ -d "$bench_dir/module-cache" ]; then
+		find "$bench_dir/module-cache" -type d -exec chmod u+w {} + || bench_cleanup_failed=1;
+	fi;
+	rm -rf "$bench_dir" || bench_cleanup_failed=1;
+	rm -f "$base_output_tmp" "$head_output_tmp" "$bench_packages_tmp" "$bench_definitions_tmp" || bench_cleanup_failed=1;
+	if [ "$1" -ne 0 ]; then exit "$1"; fi;
+	exit "$bench_cleanup_failed";
+' EXIT;
+trap 'exit 130' INT;
+trap 'exit 143' TERM;
+head_tree="$PWD";
+if prepare_reviewed_report && mkdir "$bench_dir/home" &&
+	report_git -c core.hooksPath=/dev/null worktree add --detach "$bench_dir/head" "$report_head" >/dev/null; then
+	head_tree="$bench_dir/head";
+	report_prepared=1;
+	if ! report_git -c core.hooksPath=/dev/null worktree add --detach "$base_tree" "$base_commit" >/dev/null; then
+		fail_invalid_memory_gate "base benchmark revision '$base_commit' could not be prepared.";
+	fi;
+	if ! prefetch_reviewed_report_modules; then
+		fail_invalid_memory_gate "reviewed base modules could not be downloaded and verified with the committed inputs.";
+	fi;
+fi;
 benchmark_harness_selector_bin="$bench_dir/benchharness";
 benchmark_harness_selector_src="$bench_dir/benchharness.go";
 cat > "$benchmark_harness_selector_src" <<'GOEOF';
@@ -358,10 +526,13 @@ import (
 	"bufio"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -379,24 +550,45 @@ type harnessDecl struct {
 }
 
 func main() {
-	if len(os.Args) != 3 {
-		fmt.Fprintln(os.Stderr, "usage: benchharness <package-dir> <test|xtest>")
+	if err := runHarness(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
-	}
-
-	manifest, err := benchmarkHarnessManifest(os.Args[1], os.Args[2], os.Stdin)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "resolve benchmark harness files: %v\n", err)
-		os.Exit(2)
-	}
-	for _, line := range manifest {
-		fmt.Println(line)
 	}
 }
 
-func benchmarkHarnessManifest(dir, kind string, stdin *os.File) ([]string, error) {
+func runHarness() error {
+	if len(os.Args) == 3 && os.Args[1] == "validate" {
+		rows, err := validateHarnessEnvelope(os.Stdin, os.Args[2])
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if _, err := fmt.Fprintln(os.Stdout, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if len(os.Args) != 5 {
+		return fmt.Errorf("usage: benchharness <package-dir> <test|xtest> <normal-metadata> <import-path>")
+	}
+	metadata, err := readHarnessPackage(os.Args[3], os.Args[1], os.Args[4])
+	if err != nil {
+		return err
+	}
+	rows, err := benchmarkHarnessManifest(os.Args[1], os.Args[2], os.Stdin, metadata)
+	if err != nil {
+		return err
+	}
+	return writeHarnessEnvelope(os.Stdout, os.Args[2], rows)
+}
+
+func benchmarkHarnessManifest(dir, kind string, stdin *os.File, metadata harnessPackage) ([]string, error) {
 	files, err := readFileList(stdin)
 	if err != nil {
+		return nil, err
+	}
+	if err := metadata.validateTests(kind, files); err != nil {
 		return nil, err
 	}
 	parsed := make(map[string]*ast.File, len(files))
@@ -419,23 +611,43 @@ func benchmarkHarnessManifest(dir, kind string, stdin *os.File) ([]string, error
 		parsed[rel] = file
 		filesets[rel] = fset
 		sources[rel] = src
-		for _, decl := range file.Decls {
-			for _, name := range declaredNames(decl) {
-				decls[name] = append(decls[name], harnessDecl{file: rel, decl: decl})
-			}
-			if recvType := methodReceiverTypeName(decl); recvType != "" {
-				decls[recvType] = append(decls[recvType], harnessDecl{file: rel, decl: decl})
-			}
-			for _, name := range importLocalNames(decl) {
-				decls[name] = append(decls[name], harnessDecl{file: rel, decl: decl})
-			}
-			if rootDeclarationCanAffectBenchmark(decl, modInfo) {
-				roots = append(roots, harnessDecl{file: rel, decl: decl})
-			}
-		}
+		roots = registerHarnessDeclarations(decls, roots, rel, file, modInfo)
 	}
 
 	selectedDecls, seenNames := selectedBenchmarkHarnessFiles(roots, decls)
+	selectedDecls = protectHarnessImports(parsed, selectedDecls)
+	manifest, err := selectedHarnessRows(dir, kind, files, parsed, filesets, sources, selectedDecls, seenNames)
+	if err != nil {
+		return nil, err
+	}
+	edges, err := harnessInitializationRows(dir, kind, metadata, parsed, modInfo)
+	if err != nil {
+		return nil, err
+	}
+	manifest = append(manifest, edges...)
+	sort.Strings(manifest)
+	return manifest, nil
+}
+
+func registerHarnessDeclarations(decls map[string][]harnessDecl, roots []harnessDecl, rel string, file *ast.File, modInfo moduleInfo) []harnessDecl {
+	for _, decl := range file.Decls {
+		for _, name := range declaredNames(decl) {
+			decls[name] = append(decls[name], harnessDecl{file: rel, decl: decl})
+		}
+		if recvType := methodReceiverTypeName(decl); recvType != "" {
+			decls[recvType] = append(decls[recvType], harnessDecl{file: rel, decl: decl})
+		}
+		for _, name := range importLocalNames(decl) {
+			decls[name] = append(decls[name], harnessDecl{file: rel, decl: decl})
+		}
+		if rootDeclarationCanAffectBenchmark(decl, modInfo) {
+			roots = append(roots, harnessDecl{file: rel, decl: decl})
+		}
+	}
+	return roots
+}
+
+func selectedHarnessRows(dir, kind string, files []string, parsed map[string]*ast.File, filesets map[string]*token.FileSet, sources map[string][]byte, selectedDecls map[string][]ast.Decl, seenNames map[string]struct{}) ([]string, error) {
 	manifest := make([]string, 0, len(selectedDecls))
 	seen := make(map[string]struct{})
 	for _, rel := range files {
@@ -443,8 +655,10 @@ func benchmarkHarnessManifest(dir, kind string, stdin *os.File) ([]string, error
 		if !ok {
 			continue
 		}
-		declHash := selectedDeclarationsSourceHash(sources[rel], filesets[rel], fileDecls)
-		appendManifestLine(&manifest, seen, kind, rel, declHash)
+		if len(fileDecls) > 0 {
+			declHash := selectedDeclarationsSourceHash(sources[rel], filesets[rel], fileDecls)
+			appendManifestLine(&manifest, seen, kind, rel, declHash)
+		}
 		embedFiles, err := embeddedFilesForSelectedFile(dir, parsed[rel], seenNames)
 		if err != nil {
 			return nil, fmt.Errorf("resolve embeds in %s: %w", rel, err)
@@ -453,8 +667,231 @@ func benchmarkHarnessManifest(dir, kind string, stdin *os.File) ([]string, error
 			appendManifestLine(&manifest, seen, kind+"-embed", embedFile, "")
 		}
 	}
-	sort.Strings(manifest)
 	return manifest, nil
+}
+
+type harnessPackage struct {
+	Dir, ImportPath, ForTest                     string
+	GoFiles, CgoFiles, TestGoFiles, XTestGoFiles []string
+}
+
+func readHarnessPackage(name, dir, importPath string) (_ harnessPackage, err error) {
+	var metadata harnessPackage
+	file, err := os.Open(name)
+	if err != nil {
+		return metadata, err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	decoder := json.NewDecoder(file)
+	if err := decoder.Decode(&metadata); err != nil {
+		return metadata, err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return metadata, fmt.Errorf("invalid trailing package metadata")
+	}
+	absolute, err := filepath.Abs(dir)
+	if err != nil {
+		return metadata, err
+	}
+	if metadata.Dir != absolute || metadata.ImportPath != importPath || importPath == "" || metadata.ForTest != "" {
+		return metadata, fmt.Errorf("normal package metadata identity mismatch")
+	}
+	return metadata, nil
+}
+
+func (hp *harnessPackage) validateTests(kind string, files []string) error {
+	expected := hp.TestGoFiles
+	if kind == "xtest" {
+		expected = hp.XTestGoFiles
+	} else if kind != "test" {
+		return fmt.Errorf("invalid harness kind %q", kind)
+	}
+	left, right := append([]string(nil), files...), append([]string(nil), expected...)
+	sort.Strings(left)
+	sort.Strings(right)
+	if strings.Join(left, "\n") != strings.Join(right, "\n") {
+		return fmt.Errorf("test inventory does not match normal package metadata")
+	}
+	return nil
+}
+
+// Keep the old closure and embed names; only import emission has new provenance.
+func protectHarnessImports(parsed map[string]*ast.File, selected map[string][]ast.Decl) map[string][]ast.Decl {
+	references, codeFiles := harnessBindingOrigins(selected)
+	result := make(map[string][]ast.Decl, len(selected))
+	for file, declarations := range selected {
+		result[file] = nil // Retain original selected-file eligibility for embeds.
+		for _, decl := range declarations {
+			if !isImportDeclaration(decl) {
+				result[file] = append(result[file], decl)
+			}
+		}
+	}
+	for file, node := range parsed {
+		for _, decl := range node.Decls {
+			if isImportDeclaration(decl) && retainHarnessImport(decl, codeFiles[file], references) {
+				result[file] = append(result[file], decl)
+			}
+		}
+	}
+	return result
+}
+
+func harnessBindingOrigins(selected map[string][]ast.Decl) (map[string]bool, map[string]bool) {
+	references := make(map[string]bool)
+	codeFiles := make(map[string]bool)
+	for file, declarations := range selected {
+		for _, decl := range declarations {
+			if isImportDeclaration(decl) {
+				continue
+			}
+			codeFiles[file] = true
+			for name := range referencedPackageNames(decl) {
+				references[name] = true
+			}
+		}
+	}
+	return references, codeFiles
+}
+
+func isImportDeclaration(decl ast.Decl) bool {
+	group, ok := decl.(*ast.GenDecl)
+	return ok && group.Tok == token.IMPORT
+}
+
+func retainHarnessImport(decl ast.Decl, codeFile bool, references map[string]bool) bool {
+	if codeFile {
+		return true
+	}
+	group := decl.(*ast.GenDecl)
+	for _, spec := range group.Specs {
+		imported := spec.(*ast.ImportSpec)
+		if imported.Name == nil {
+			continue
+		}
+		name := imported.Name.Name
+		if name == "_" || name == "." || references[name] {
+			return true
+		}
+	}
+	return false
+}
+
+func harnessInitializationRows(dir, kind string, metadata harnessPackage, parsed map[string]*ast.File, mod moduleInfo) ([]string, error) {
+	paths := make(map[string]bool)
+	for _, file := range parsed {
+		collectHarnessInitialization(paths, file, mod)
+	}
+	if kind == "test" {
+		for _, name := range append(append([]string(nil), metadata.GoFiles...), metadata.CgoFiles...) {
+			if !fs.ValidPath(name) || filepath.Base(name) != name || !strings.HasSuffix(name, ".go") {
+				return nil, fmt.Errorf("invalid normal package source %q", name)
+			}
+			file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(dir, name), nil, parser.ImportsOnly)
+			if err != nil {
+				return nil, err
+			}
+			collectHarnessInitialization(paths, file, mod)
+		}
+	}
+	rows := make([]string, 0, len(paths))
+	for path := range paths {
+		rows = append(rows, kind+"-init\t"+path+"\t"+harnessInitializationHash(kind, path))
+	}
+	return rows, nil
+}
+
+func collectHarnessInitialization(paths map[string]bool, file *ast.File, mod moduleInfo) {
+	for _, spec := range file.Imports {
+		if importCanAffectBenchmark(spec, mod) {
+			paths[importPath(spec)] = true
+		}
+	}
+}
+
+func harnessInitializationHash(kind, path string) string {
+	sum := sha256.Sum256([]byte("harness-init-v1\n" + kind + "\n" + path + "\n"))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func harnessPayload(rows []string) string {
+	if len(rows) == 0 {
+		return ""
+	}
+	return strings.Join(rows, "\n") + "\n"
+}
+
+func writeHarnessEnvelope(writer io.Writer, kind string, rows []string) error {
+	payload := harnessPayload(rows)
+	digest := sha256.Sum256([]byte(payload))
+	_, err := fmt.Fprintf(writer, "harness-v1\t%s\n%sharness-end\t%s\t%d\tsha256:%x\n", kind, payload, kind, len(rows), digest)
+	return err
+}
+
+func validateHarnessEnvelope(reader io.Reader, kind string) ([]string, error) {
+	if kind != "test" && kind != "xtest" {
+		return nil, fmt.Errorf("invalid expected harness kind")
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, err
+	}
+	if !utf8.Valid(data) || len(data) == 0 || data[len(data)-1] != '\n' {
+		return nil, fmt.Errorf("incomplete harness envelope")
+	}
+	lines := strings.Split(string(data[:len(data)-1]), "\n")
+	if len(lines) < 2 || lines[0] != "harness-v1\t"+kind {
+		return nil, fmt.Errorf("invalid harness header")
+	}
+	rows := lines[1 : len(lines)-1]
+	if err := validateHarnessRows(rows, kind); err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256([]byte(harnessPayload(rows)))
+	expected := fmt.Sprintf("harness-end\t%s\t%d\tsha256:%x", kind, len(rows), digest)
+	if lines[len(lines)-1] != expected {
+		return nil, fmt.Errorf("invalid harness completion")
+	}
+	return rows, nil
+}
+
+func validateHarnessRows(rows []string, kind string) error {
+	seen := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		if seen[row] {
+			return fmt.Errorf("duplicate harness row")
+		}
+		seen[row] = true
+		fields := strings.Split(row, "\t")
+		if len(fields) != 3 || fields[1] == "" || strings.ContainsAny(row, "\r\n") {
+			return fmt.Errorf("invalid harness row fields")
+		}
+		if err := validateHarnessRow(fields, kind); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateHarnessRow(fields []string, kind string) error {
+	switch fields[0] {
+	case kind + "-embed":
+		if fields[2] == "" && fs.ValidPath(fields[1]) {
+			return nil
+		}
+	case kind + "-init":
+		if fields[2] == harnessInitializationHash(kind, fields[1]) {
+			return nil
+		}
+	case kind:
+		hash := strings.TrimPrefix(fields[2], "sha256:")
+		decoded, err := hex.DecodeString(hash)
+		if err == nil && len(decoded) == sha256.Size && fields[2] == "sha256:"+hex.EncodeToString(decoded) && fs.ValidPath(fields[1]) {
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid harness row kind, identity or hash")
 }
 
 // selectedDeclarationsSourceHash hashes only the source text of the
@@ -1203,7 +1640,7 @@ func uniqueStrings(values []string) []string {
 	return out
 }
 GOEOF
-if ! GOFLAGS=-buildvcs=false run_validated_go "benchmark harness selector build" build -o "$benchmark_harness_selector_bin" "$benchmark_harness_selector_src"; then
+if ! GOFLAGS=-buildvcs=false run_validated_go "benchmark harness selector build" build -trimpath -o "$benchmark_harness_selector_bin" "$benchmark_harness_selector_src"; then
 	fail_invalid_memory_gate "benchmark harness selector could not be built.";
 fi;
 echo "Running memory benchmark delta against $base_ref.";
@@ -1215,8 +1652,11 @@ printf "Memory benchmark GO_BIN: %s\nMemory benchmark Go toolchain: %s\n" "$go_b
 if [ -z "$MEMORY_BENCH_PACKAGES" ]; then
 	fail_invalid_memory_gate "configured MEMORY_BENCH_PACKAGES must not be empty.";
 fi;
-# shellcheck disable=SC2086 # MEMORY_BENCH_PACKAGES is a space-delimited package list.
-if ! GOFLAGS=-buildvcs=false run_validated_go "head benchmark package resolution" list $MEMORY_BENCH_PACKAGES > "$bench_packages_tmp" 2>&1; then
+set --;
+for bench_package_target in $MEMORY_BENCH_PACKAGES; do
+	set -- "$@" "$bench_package_target";
+done;
+if ! (cd "$head_tree" && GOFLAGS=-buildvcs=false run_validated_go "head benchmark package resolution" list "$@") > "$bench_packages_tmp"; then
 	cat "$bench_packages_tmp";
 	fail_invalid_memory_gate "head benchmark package targets could not be resolved.";
 fi;
@@ -1225,7 +1665,7 @@ while IFS= read -r bench_pkg; do
 	[ -n "$bench_pkg" ] || continue;
 	pkg_bench_tmp=$(mktemp);
 	pkg_names_tmp=$(mktemp);
-	if ! GOFLAGS=-buildvcs=false run_validated_go_test "head benchmark discovery for '$bench_pkg'" -run '^$' -list '^Benchmark' "$bench_pkg" > "$pkg_bench_tmp" 2>&1; then
+	if ! (cd "$head_tree" && GOFLAGS=-buildvcs=false run_validated_go_test "head benchmark discovery for '$bench_pkg'" -run '^$' -list '^Benchmark' "$bench_pkg") > "$pkg_bench_tmp" 2>&1; then
 		cat "$pkg_bench_tmp";
 		rm -f "$pkg_bench_tmp" "$pkg_names_tmp";
 		fail_invalid_memory_gate "head benchmark definition could not be resolved from package '$bench_pkg'.";
@@ -1235,7 +1675,7 @@ while IFS= read -r bench_pkg; do
 		rm -f "$pkg_bench_tmp" "$pkg_names_tmp";
 		fail_invalid_memory_gate "configured head benchmark package target '$bench_pkg' resolved zero selected benchmarks.";
 	fi;
-	if ! harness_fingerprint=$(benchmark_harness_fingerprint "$bench_pkg"); then
+	if ! harness_fingerprint=$(cd "$head_tree" && benchmark_harness_fingerprint "$bench_pkg"); then
 		rm -f "$pkg_bench_tmp" "$pkg_names_tmp";
 		fail_invalid_memory_gate "head benchmark harness fingerprint could not be resolved from package '$bench_pkg'.";
 	fi;
@@ -1249,19 +1689,26 @@ while IFS=$(printf '\t') read -r bench_pkg bench_selection harness_fingerprint; 
 	definition_metadata=$(format_benchmark_definition "$bench_pkg" "$bench_selection" "$harness_fingerprint");
 	printf "  %s\n" "$definition_metadata";
 done < "$bench_definitions_tmp";
-if ! (unset GIT_INDEX_FILE; git worktree add --detach "$base_tree" "$base_commit" >/dev/null); then
+if [ "$report_prepared" != "1" ] && ! (unset GIT_INDEX_FILE; git worktree add --detach "$base_tree" "$base_commit" >/dev/null); then
 	fail_invalid_memory_gate "base benchmark revision '$base_commit' could not be prepared.";
 fi;
+report_receipt="";
+: > "$base_definitions_tmp";
 while IFS=$(printf '\t') read -r bench_pkg bench_selection harness_fingerprint; do
 	if ! base_harness_fingerprint=$(cd "$base_tree" && benchmark_harness_fingerprint "$bench_pkg"); then
 		fail_invalid_memory_gate "base benchmark harness fingerprint could not be resolved for package '$bench_pkg'.";
 	fi;
 	if [ "$base_harness_fingerprint" != "$harness_fingerprint" ]; then
-		if [ "$MEMORY_BENCH_ENFORCE" = "0" ]; then
-			report_harness_change_requires_approval "base benchmark definition for package '$bench_pkg' does not match the resolved head harness fingerprint.";
+		if report_receipt=$(admit_reviewed_report "$bench_pkg" "$bench_selection" "$base_harness_fingerprint" "$harness_fingerprint"); then
+			printf 'Protected report benchmark qualification: %s\n' "$report_receipt";
+		else
+			if [ "$MEMORY_BENCH_ENFORCE" = "0" ]; then
+				report_harness_change_requires_approval "base benchmark definition for package '$bench_pkg' does not match the resolved head harness fingerprint.";
+			fi;
+			fail_invalid_memory_gate "base benchmark definition for package '$bench_pkg' does not match the resolved head harness fingerprint.";
 		fi;
-		fail_invalid_memory_gate "base benchmark definition for package '$bench_pkg' does not match the resolved head harness fingerprint.";
 	fi;
+	printf '%s\t%s\t%s\n' "$bench_pkg" "$bench_selection" "$base_harness_fingerprint" >> "$base_definitions_tmp";
 done < "$bench_definitions_tmp";
 while IFS=$(printf '\t') read -r bench_pkg bench_selection harness_fingerprint; do
 	definition_metadata=$(format_benchmark_definition "$bench_pkg" "$bench_selection" "$harness_fingerprint");
@@ -1276,14 +1723,14 @@ while IFS=$(printf '\t') read -r bench_pkg bench_selection harness_fingerprint; 
 	cat "$bench_run_output_tmp";
 	cat "$bench_run_output_tmp" >> "$base_output_tmp";
 	rm -f "$bench_run_output_tmp";
-done < "$bench_definitions_tmp";
+done < "$base_definitions_tmp";
 cp "$base_output_tmp" "$BENCH_BASE_OUTPUT";
 while IFS=$(printf '\t') read -r bench_pkg bench_selection harness_fingerprint; do
 	definition_metadata=$(format_benchmark_definition "$bench_pkg" "$bench_selection" "$harness_fingerprint");
 	printf "Applied head benchmark definition: %s\n" "$definition_metadata";
 	printf "Applied head benchmark definition: %s\n" "$definition_metadata" >> "$head_output_tmp";
 	bench_run_output_tmp=$(mktemp);
-	if ! GOFLAGS=-buildvcs=false run_validated_go_test "head benchmark execution for '$bench_pkg'" -run '^$' -bench "$bench_selection" -benchmem -count="$BENCH_COUNT" -benchtime="$BENCH_TIME" "$bench_pkg" > "$bench_run_output_tmp" 2>&1; then
+	if ! (cd "$head_tree" && GOFLAGS=-buildvcs=false run_validated_go_test "head benchmark execution for '$bench_pkg'" -run '^$' -bench "$bench_selection" -benchmem -count="$BENCH_COUNT" -benchtime="$BENCH_TIME" "$bench_pkg") > "$bench_run_output_tmp" 2>&1; then
 		cat "$bench_run_output_tmp";
 		rm -f "$bench_run_output_tmp";
 		fail_invalid_memory_gate "head benchmark definition for package '$bench_pkg' with selection '$bench_selection' could not be applied unchanged.";
@@ -1294,13 +1741,20 @@ while IFS=$(printf '\t') read -r bench_pkg bench_selection harness_fingerprint; 
 done < "$bench_definitions_tmp";
 cp "$head_output_tmp" "$BENCH_HEAD_OUTPUT";
 benchdelta_bin="$bench_dir/benchdelta";
-if ! GOFLAGS=-buildvcs=false run_validated_go "benchdelta helper build" build -o "$benchdelta_bin" ./tools/benchdelta; then
+delta_tree="$PWD";
+if [ "$report_prepared" = "1" ]; then
+	delta_tree="$base_tree";
+fi;
+if ! (cd "$delta_tree" && GOFLAGS=-buildvcs=false run_validated_go "benchdelta helper build" build -o "$benchdelta_bin" ./tools/benchdelta); then
 	fail_invalid_memory_gate "benchdelta helper could not be built.";
 fi;
 set +e;
 "$benchdelta_bin" -base "$BENCH_BASE_OUTPUT" -head "$BENCH_HEAD_OUTPUT" -max-bytes-pct "$MEMORY_BENCH_MAX_BYTES_PCT" -max-allocs-pct "$MEMORY_BENCH_MAX_ALLOCS_PCT" -summary-out "$MEMORY_BENCH_SUMMARY";
 status=$?;
 set -e;
+if [ -n "$report_receipt" ] && [ -f "$MEMORY_BENCH_SUMMARY" ]; then
+	printf "\nProtected report benchmark qualification: \`%s\`\n" "$report_receipt" >> "$MEMORY_BENCH_SUMMARY";
+fi;
 write_memory_bench_status "$status";
 if [ "$MEMORY_BENCH_ENFORCE" = "0" ] && [ "$status" -eq 1 ]; then
 	exit 0;

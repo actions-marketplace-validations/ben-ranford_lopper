@@ -797,7 +797,7 @@ func TestSyncOSVManifestWriteSizeLimit(t *testing.T) {
 
 	for _, tc := range []advisoryManifestSizeCase{
 		{name: "exact limit succeeds", target: maxCacheManifestBytes},
-		{name: "one byte over limit preserves prior manifest", target: maxCacheManifestBytes + 1, wantError: true},
+		{name: "one byte over limit prunes history", target: maxCacheManifestBytes + 1, wantPrune: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runAdvisoryManifestSizeCase(t, server, now, snapshot, tc)
@@ -808,14 +808,12 @@ func TestSyncOSVManifestWriteSizeLimit(t *testing.T) {
 type advisoryManifestSizeCase struct {
 	name      string
 	target    int64
-	wantError bool
+	wantPrune bool
 }
 
 type advisoryManifestSizeFixture struct {
 	cachePath        string
 	manifestPath     string
-	priorManifest    CacheManifest
-	priorPayload     []byte
 	wantFinalPayload []byte
 	snapshot         CacheSnapshot
 }
@@ -833,9 +831,11 @@ func runAdvisoryManifestSizeCase(t *testing.T, server *httptest.Server, now time
 	if readErr != nil {
 		t.Fatalf("read manifest after sync: %v", readErr)
 	}
-	if tc.wantError {
-		advisoryAssertRejectedManifestSizeUpdate(t, fixture, gotPayload, err)
-		return
+	if tc.wantPrune {
+		fixture.wantFinalPayload = testCacheManifestPayload(t, CacheManifest{
+			SchemaVersion: manifestSchemaVersion, UpdatedAt: now.Format(time.RFC3339),
+			Latest: snapshot.ID, Snapshots: []CacheSnapshot{snapshot},
+		})
 	}
 	if err != nil {
 		t.Fatalf("sync OSV at manifest size limit: %v", err)
@@ -886,33 +886,8 @@ func newAdvisoryManifestSizeFixture(t *testing.T, now time.Time, snapshot CacheS
 	return advisoryManifestSizeFixture{
 		cachePath:        cachePath,
 		manifestPath:     manifestPath,
-		priorManifest:    priorManifest,
-		priorPayload:     priorPayload,
 		wantFinalPayload: wantFinalPayload,
 		snapshot:         snapshot,
-	}
-}
-
-func advisoryAssertRejectedManifestSizeUpdate(t *testing.T, fixture advisoryManifestSizeFixture, gotPayload []byte, syncErr error) {
-	t.Helper()
-	if !errors.Is(syncErr, safeio.ErrFileTooLarge) {
-		t.Fatalf("expected manifest size error, got %v", syncErr)
-	}
-	if !strings.Contains(syncErr.Error(), "write advisory cache manifest") {
-		t.Fatalf("expected advisory manifest write context, got %v", syncErr)
-	}
-	if !bytes.Equal(gotPayload, fixture.priorPayload) {
-		t.Fatal("rejected manifest update replaced the prior manifest")
-	}
-	if _, statErr := os.Stat(filepath.Join(fixture.cachePath, fixture.snapshot.Path)); !os.IsNotExist(statErr) {
-		t.Fatalf("expected rejected manifest update to remove new snapshot %q, got %v", fixture.snapshot.Path, statErr)
-	}
-	manifest, loadErr := LoadCacheManifest(fixture.cachePath)
-	if loadErr != nil {
-		t.Fatalf("load prior manifest after rejected update: %v", loadErr)
-	}
-	if manifest.Latest != fixture.priorManifest.Latest || len(manifest.Snapshots) != 1 {
-		t.Fatalf("unexpected prior manifest after rejected update: latest=%q snapshots=%d", manifest.Latest, len(manifest.Snapshots))
 	}
 }
 
@@ -1799,6 +1774,17 @@ func TestValidateOSVJSONSnapshot(t *testing.T) {
 }
 
 func TestValidateDownloadedOSVJSONErrors(t *testing.T) {
+	assertSnapshotOpenFailures(t, validateDownloadedOSVJSON)
+	openSnapshot := func() (io.ReadCloser, error) {
+		return &errCloseReadCloser{Reader: strings.NewReader(`[]`)}, nil
+	}
+	if err := validateDownloadedOSVJSON(openSnapshot); err == nil || !strings.Contains(err.Error(), "close snapshot after validation") {
+		t.Fatalf("expected close validation error, got %v", err)
+	}
+}
+
+func assertSnapshotOpenFailures(t *testing.T, validate func(snapshotOpener) error) {
+	t.Helper()
 	openErr := errors.New("open failure")
 	for _, tc := range []struct {
 		name         string
@@ -1819,122 +1805,14 @@ func TestValidateDownloadedOSVJSONErrors(t *testing.T) {
 			},
 			wantError: "nil file",
 		},
-		{
-			name: "close failure",
-			openSnapshot: func() (io.ReadCloser, error) {
-				return &errCloseReadCloser{Reader: strings.NewReader(`[]`)}, nil
-			},
-			wantError: "close snapshot after validation",
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateDownloadedOSVJSON(tc.openSnapshot)
+			err := validate(tc.openSnapshot)
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("expected %q validation error, got %v", tc.wantError, err)
 			}
 		})
 	}
-}
-
-func TestValidateDownloadedOSVZipErrors(t *testing.T) {
-	payload := testOSVZip(t, "GO-2021-0113.json", testOSVAdvisory("GO-2021-0113"))
-	openErr := errors.New("open failure")
-	for _, tc := range []struct {
-		name         string
-		openSnapshot snapshotOpener
-		wantError    string
-	}{
-		{
-			name: "open failure",
-			openSnapshot: func() (io.ReadCloser, error) {
-				return nil, openErr
-			},
-			wantError: openErr.Error(),
-		},
-		{
-			name: "nil file",
-			openSnapshot: func() (io.ReadCloser, error) {
-				return nil, nil
-			},
-			wantError: "nil file",
-		},
-		{
-			name: "random access unavailable",
-			openSnapshot: func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(payload)), nil
-			},
-			wantError: "random access unavailable",
-		},
-		{
-			name: "close failure",
-			openSnapshot: func() (io.ReadCloser, error) {
-				return &errCloseReaderAt{Reader: bytes.NewReader(payload)}, nil
-			},
-			wantError: "close snapshot after validation",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := validateDownloadedOSVZip(tc.openSnapshot, int64(len(payload)))
-			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-				t.Fatalf("expected %q validation error, got %v", tc.wantError, err)
-			}
-		})
-	}
-}
-
-func TestValidateOSVZipSnapshotRejectsUnusableArchives(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		payload []byte
-	}{
-		{name: "malformed", payload: []byte("PK\x03\x04zip")},
-		{name: "no JSON entries", payload: testOSVZip(t, "README.txt", "not an advisory")},
-		{name: "directory only", payload: testOSVZip(t, "nested/", "")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := validateOSVZipSnapshot(bytes.NewReader(tc.payload), int64(len(tc.payload))); err == nil {
-				t.Fatal("expected unusable ZIP archive to be rejected")
-			}
-		})
-	}
-}
-
-func TestValidateOSVZipSnapshotValidatesEveryEntry(t *testing.T) {
-	t.Run("multiple valid entries", func(t *testing.T) {
-		payload := testOSVZipEntries(t, testOSVZipEntry{name: "GO-1.json", payload: testOSVAdvisory("GO-1"), method: zip.Deflate}, testOSVZipEntry{name: "README.txt", payload: "OSV snapshot", method: zip.Store}, testOSVZipEntry{name: "GO-2.json", payload: testOSVAdvisory("GO-2"), method: zip.Deflate})
-		if err := validateOSVZipSnapshot(bytes.NewReader(payload), int64(len(payload))); err != nil {
-			t.Fatalf("validate complete OSV ZIP snapshot: %v", err)
-		}
-	})
-
-	t.Run("invalid later JSON", func(t *testing.T) {
-		payload := testOSVZipEntries(t, testOSVZipEntry{name: "GO-1.json", payload: testOSVAdvisory("GO-1"), method: zip.Deflate}, testOSVZipEntry{name: "response.json", payload: `{"error":"quota exceeded"}`, method: zip.Deflate})
-		if err := validateOSVZipSnapshot(bytes.NewReader(payload), int64(len(payload))); err == nil {
-			t.Fatal("expected invalid later JSON entry to be rejected")
-		}
-	})
-
-	t.Run("corrupt later entry", func(t *testing.T) {
-		laterPayload := "later entry must be checksum verified"
-		payload := testOSVZipEntries(t, testOSVZipEntry{name: "GO-1.json", payload: testOSVAdvisory("GO-1"), method: zip.Deflate}, testOSVZipEntry{name: "metadata.txt", payload: laterPayload, method: zip.Store})
-		payloadOffset := bytes.Index(payload, []byte(laterPayload))
-		if payloadOffset < 0 {
-			t.Fatal("locate stored ZIP entry payload")
-		}
-		payload[payloadOffset] ^= 0xff
-
-		if err := validateOSVZipSnapshot(bytes.NewReader(payload), int64(len(payload))); !errors.Is(err, zip.ErrChecksum) {
-			t.Fatalf("expected later ZIP checksum error, got %v", err)
-		}
-	})
-
-	t.Run("excessive expansion", func(t *testing.T) {
-		largeAdvisory := strings.Replace(testOSVAdvisory("GO-1"), `"affected":`, `"details":"`+strings.Repeat("a", 2*1024*1024)+`","affected":`, 1)
-		payload := testOSVZip(t, "GO-1.json", largeAdvisory)
-		if err := validateOSVZipSnapshot(bytes.NewReader(payload), int64(len(payload))); err == nil {
-			t.Fatal("expected excessive ZIP expansion to be rejected")
-		}
-	})
 }
 
 func TestValidateOSVZipBoundsRejectsAbsoluteExpandedSize(t *testing.T) {

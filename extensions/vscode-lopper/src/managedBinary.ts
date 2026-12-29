@@ -18,6 +18,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as tar from "tar";
 
+import { isResolvedPathInsideWorkspace } from "./workspacePaths";
+
 export interface GitHubReleaseAsset {
   name: string;
   browser_download_url: string;
@@ -408,7 +410,7 @@ export class LopperBinaryLifecycleManager implements BinaryLifecycleManager {
   }
 
   private async isWorkspaceLocalBinary(binaryPath: string, workspaceRoots: readonly string[]): Promise<boolean> {
-    if (workspaceRoots.some((workspaceRoot) => isPathInsideWorkspace(binaryPath, workspaceRoot))) {
+    if (workspaceRoots.some((workspaceRoot) => isResolvedPathInsideWorkspace(binaryPath, workspaceRoot))) {
       return true;
     }
 
@@ -417,7 +419,7 @@ export class LopperBinaryLifecycleManager implements BinaryLifecycleManager {
         this.canonicalizePath(binaryPath),
         ...workspaceRoots.map((workspaceRoot) => this.canonicalizePath(workspaceRoot)),
       ]);
-      return canonicalWorkspaceRoots.some((workspaceRoot) => isPathInsideWorkspace(canonicalBinaryPath, workspaceRoot));
+      return canonicalWorkspaceRoots.some((workspaceRoot) => isResolvedPathInsideWorkspace(canonicalBinaryPath, workspaceRoot));
     } catch (error) {
       const detail = error instanceof Error && error.message ? `: ${error.message}` : "";
       this.output.appendLine(
@@ -764,15 +766,19 @@ function executableCandidates(command: string, platform: NodeJS.Platform): strin
 
 async function extractZipArchive(archivePath: string, extractDir: string): Promise<void> {
   const zip = new AdmZip(archivePath);
-  for (const entry of zip.getEntries()) {
-    const destinationPath = archiveDestinationPath(extractDir, entry.entryName);
-    if (entry.isDirectory) {
-      await mkdir(destinationPath, { recursive: true });
-      continue;
-    }
-    await mkdir(path.dirname(destinationPath), { recursive: true });
-    await writeFile(destinationPath, entry.getData());
-  }
+  // Entries can share a destination after normalization, so preserve archive order.
+  await zip.getEntries().reduce<Promise<void>>(
+    (previous, entry) => previous.then(async () => {
+      const destinationPath = archiveDestinationPath(extractDir, entry.entryName);
+      if (entry.isDirectory) {
+        await mkdir(destinationPath, { recursive: true });
+        return;
+      }
+      await mkdir(path.dirname(destinationPath), { recursive: true });
+      await writeFile(destinationPath, entry.getData());
+    }),
+    Promise.resolve(),
+  );
 }
 
 async function extractTarArchive(archivePath: string, extractDir: string): Promise<void> {
@@ -780,7 +786,6 @@ async function extractTarArchive(archivePath: string, extractDir: string): Promi
   await tar.x({
     file: archivePath,
     cwd: extractDir,
-    gzip: true,
     preservePaths: false,
     strict: true,
     filter: (entryPath) => {
@@ -871,12 +876,7 @@ function archSegment(arch: string): string {
   }
 }
 
-function isPathInsideWorkspace(candidatePath: string, workspaceRoot: string): boolean {
-  const relativePath = path.relative(path.resolve(workspaceRoot), path.resolve(candidatePath));
-  return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
-}
-
-async function canonicalPath(targetPath: string): Promise<string> {
+function canonicalPath(targetPath: string): Promise<string> {
   return realpath(targetPath);
 }
 

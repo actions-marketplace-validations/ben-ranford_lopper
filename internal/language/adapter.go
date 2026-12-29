@@ -14,6 +14,8 @@ const All = "all"
 
 type AnalysisOptions struct {
 	RepoPath                          string
+	ScopeMode                         string
+	IsolatedProjectRoots              []string
 	ExcludedPaths                     []string
 	ExcludedFiles                     []string
 	Dependency                        string
@@ -24,6 +26,16 @@ type AnalysisOptions struct {
 	MinUsagePercentForRecommendations *int
 	RemovalCandidateWeights           *report.RemovalCandidateWeights
 	IncludeRegistryProvenance         bool
+	// DeferSummary lets the analysis service summarize after it merges and annotates dependencies.
+	DeferSummary bool
+}
+
+// AdapterSummary computes the standalone report summary when the caller needs it.
+func (o *AnalysisOptions) AdapterSummary(dependencies []report.DependencyReport) *report.Summary {
+	if o.DeferSummary {
+		return nil
+	}
+	return report.ComputeSummary(dependencies)
 }
 
 // Request is kept as a compatibility alias for older adapter tests and callers.
@@ -33,6 +45,9 @@ type Detection struct {
 	Matched    bool
 	Confidence int
 	Roots      []string
+	// Incomplete indicates that some optional discovery work could not finish.
+	// Matched, Confidence, and Roots describe the evidence that was confirmed.
+	Incomplete bool
 }
 
 var errDetectLifecycleUnconfigured = errors.New("adapter detect lifecycle is not configured")

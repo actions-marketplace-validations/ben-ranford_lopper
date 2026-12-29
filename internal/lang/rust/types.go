@@ -4,25 +4,33 @@ import (
 	"regexp"
 
 	"github.com/ben-ranford/lopper/internal/lang/shared"
+	"github.com/ben-ranford/lopper/internal/report"
 )
 
 const (
-	rustAdapterID        = "rust"
-	cargoTomlName        = "Cargo.toml"
-	cargoLockName        = "Cargo.lock"
-	maxDetectionEntries  = 2048
-	maxScanFiles         = 2048
-	maxScannableRustFile = 2 * 1024 * 1024
-	maxManifestCount     = 256
-	maxWarningSamples    = 5
-	localModuleCacheSep  = "\x00"
-	workspaceFieldStart  = "members"
+	rustAdapterID         = "rust"
+	cargoTomlName         = "Cargo.toml"
+	cargoLockName         = "Cargo.lock"
+	maxDetectionEntries   = 2048
+	maxScanFiles          = 2048
+	maxScannableRustFile  = 2 * 1024 * 1024
+	maxCargoManifestBytes = 2 * 1024 * 1024
+	maxManifestCount      = 256
+	maxScanRoots          = 256
+	maxUseClauseDepth     = 64
+	maxUseClauseEntries   = 512
+	maxWarningSamples     = 5
+	localModuleCacheSep   = "\x00"
+	workspaceFieldStart   = "members"
 )
 
+const maxRustUseStatementBytes = 64 * 1024
+
 type dependencyInfo struct {
-	Canonical string
-	LocalPath bool
-	Renamed   bool
+	Canonical         string
+	LocalPath         bool
+	Renamed           bool
+	InheritsWorkspace bool
 }
 
 type manifestMeta struct {
@@ -39,14 +47,16 @@ type fileScan struct {
 }
 
 type scanResult struct {
-	Files                    []fileScan
-	Warnings                 []string
-	UnresolvedImports        map[string]int
-	RenamedAliasesByDep      map[string][]string
-	LocalModuleCache         map[string]bool
-	MacroAmbiguityDetected   bool
-	SkippedLargeFiles        int
-	SkippedFilesByBoundLimit bool
+	Files                     []fileScan
+	CoverageGaps              []report.CoverageGap
+	Warnings                  []string
+	UnresolvedImports         map[string]int
+	RenamedAliasesByDep       map[string][]string
+	LocalModuleCache          map[string]bool
+	RequireDeclaredDependency bool
+	MacroAmbiguityDetected    bool
+	SkippedLargeFiles         int
+	SkippedFilesByBoundLimit  bool
 }
 
 type useImportContext struct {

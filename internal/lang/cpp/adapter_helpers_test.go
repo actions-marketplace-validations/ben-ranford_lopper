@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -247,12 +246,8 @@ func compileContextWithSourceContexts(paths ...string) (compileContext, bool) {
 }
 
 func TestCPPSystemIncludeClassifiersPreserveUsrLocalCase(t *testing.T) {
-	probePath := filepath.Join(".", "zz_system_include_probe_test.go")
-	probe := `package cpp
+	t.Parallel()
 
-import "testing"
-
-func TestSystemIncludeProbe(t *testing.T) {
 	for _, root := range []string{"/usr/include", "/usr/local/include"} {
 		if !isCompilerDefaultSystemIncludeRoot(root, true, true) {
 			t.Fatalf("expected %s to be a compiler default system root", root)
@@ -267,23 +262,6 @@ func TestSystemIncludeProbe(t *testing.T) {
 		if isLikelySystemIncludePath(path) {
 			t.Fatalf("did not expect %s to be treated as a system include path", path)
 		}
-	}
-}
-`
-	if err := os.WriteFile(probePath, []byte(probe), 0o600); err != nil {
-		t.Fatalf("write probe test: %v", err)
-	}
-	t.Cleanup(func() {
-		if err := os.Remove(probePath); err != nil && !os.IsNotExist(err) {
-			t.Fatalf("remove probe test: %v", err)
-		}
-	})
-
-	cmd := exec.Command("go", "test", "-run", "^TestSystemIncludeProbe$", ".")
-	cmd.Env = append(os.Environ(), "GOFLAGS=-buildvcs=false")
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("run system include probe: %v\n%s", err, output)
 	}
 }
 
@@ -626,6 +604,57 @@ func TestDetectWithCompileDatabaseAndCMakeSignals(t *testing.T) {
 	}
 	if !detection.Matched || detection.Confidence <= 0 || len(detection.Roots) == 0 {
 		t.Fatalf("unexpected detection result: %#v", detection)
+	}
+}
+
+func TestCompileDatabaseCommandFallbackPreservesQuotedPaths(t *testing.T) {
+	repo := t.TempDir()
+	command := `c++ -I"third party/include" -c "src/main file.cpp"`
+	content := fmt.Sprintf(`[{"directory":".","file":%q,"command":%q}]`, "src/main file.cpp", command)
+	testutil.MustWriteFile(t, filepath.Join(repo, compileCommandsFile), content)
+
+	context, err := loadCompileContext(repo)
+	if err != nil {
+		t.Fatalf("load compile context: %v", err)
+	}
+	includeDir := filepath.Join(repo, "third party", "include")
+	if !slices.Contains(context.IncludeDirs, includeDir) {
+		t.Fatalf("expected quoted include directory, got %#v", context.IncludeDirs)
+	}
+	if !slices.Contains(context.SourceFiles, filepath.Join(repo, "src", "main file.cpp")) {
+		t.Fatalf("expected quoted source path, got %#v", context.SourceFiles)
+	}
+}
+
+func TestCompileCommandEntryUsesWindowsQuotesForWindowsMetadata(t *testing.T) {
+	tests := []struct {
+		name  string
+		entry compileCommandEntry
+		want  []string
+	}{
+		{
+			name: "drive directory",
+			entry: compileCommandEntry{
+				Directory: `C:\build`,
+				Command:   `cl.exe -IC:\O'Brien\headers -I"C:\'shared include" -c C:\O'Brien\main.cpp`,
+			},
+			want: []string{"cl.exe", `-IC:\O'Brien\headers`, `-IC:\'shared include`, "-c", `C:\O'Brien\main.cpp`},
+		},
+		{
+			name: "UNC file",
+			entry: compileCommandEntry{
+				File:    `\\server\share\main.cpp`,
+				Command: `cl.exe -I\\server\O'Brien\headers -c \\server\O'Brien\main.cpp`,
+			},
+			want: []string{"cl.exe", `-I\\server\O'Brien\headers`, "-c", `\\server\O'Brien\main.cpp`},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if args := test.entry.compileArgs(); !slices.Equal(args, test.want) {
+				t.Fatalf("compileArgs() = %#v, want %#v", args, test.want)
+			}
+		})
 	}
 }
 

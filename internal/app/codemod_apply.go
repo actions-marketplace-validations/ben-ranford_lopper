@@ -63,6 +63,8 @@ type codemodContentLine struct {
 	separator string
 }
 
+const maxCodemodTargetBytes = 8 << 20
+
 func applyCodemodIfNeeded(ctx context.Context, reportData report.Report, repoPath string, req AnalyseRequest, now time.Time) (report.Report, error) {
 	if !req.ApplyCodemod {
 		return reportData, nil
@@ -186,44 +188,8 @@ func gitChangedFilesForCodemod(ctx context.Context, repoPath string) (map[string
 		return nil, false, nil
 	}
 
-	changed := map[string]struct{}{}
-	tracked, err := gitTrackedChangesForCodemod(ctx, repoPath)
-	if err != nil {
-		return nil, true, err
-	}
-	for _, path := range tracked {
-		changed[path] = struct{}{}
-	}
-
-	untracked, err := gitUntrackedFiles(ctx, repoPath)
-	if err != nil {
-		return nil, true, err
-	}
-	for _, path := range untracked {
-		changed[path] = struct{}{}
-	}
-
-	return changed, true, nil
-}
-
-func gitTrackedChangesForCodemod(ctx context.Context, repoPath string) ([]string, error) {
-	hasHead, err := gitHasVerifiedHead(ctx, repoPath)
-	if err != nil {
-		return nil, err
-	}
-	if hasHead {
-		return gitDiffNameOnly(ctx, repoPath, nil, "HEAD")
-	}
-
-	staged, err := gitDiffNameOnly(ctx, repoPath, nil, gitCachedFlag)
-	if err != nil {
-		return nil, err
-	}
-	unstaged, err := gitDiffNameOnly(ctx, repoPath, nil)
-	if err != nil {
-		return nil, err
-	}
-	return mergeGitPaths(staged, unstaged), nil
+	changed, err := collectGitChangedFiles(ctx, repoPath, gitAllChangedPaths, nil, nil)
+	return changed, true, err
 }
 
 func findCodemodReport(reportData *report.Report, dependency string) *report.CodemodReport {
@@ -262,7 +228,7 @@ func buildCodemodSkipResults(skips []report.CodemodSkip) []report.CodemodApplyRe
 
 	results := make([]report.CodemodApplyResult, 0, len(files))
 	for _, file := range files {
-		reasons := uniqueSortedStrings(grouped[file])
+		reasons := report.SortedUniqueTrimmedStrings(grouped[file])
 		results = append(results, report.CodemodApplyResult{
 			File:       file,
 			Status:     codemodApplyStatusSkipped,
@@ -274,6 +240,10 @@ func buildCodemodSkipResults(skips []report.CodemodSkip) []report.CodemodApplyRe
 }
 
 func prepareCodemodFiles(repoPath string, suggestions []report.CodemodSuggestion) ([]preparedCodemodFile, []report.CodemodApplyResult) {
+	return prepareCodemodFilesWithStat(repoPath, suggestions, os.Stat)
+}
+
+func prepareCodemodFilesWithStat(repoPath string, suggestions []report.CodemodSuggestion, stat func(string) (os.FileInfo, error)) ([]preparedCodemodFile, []report.CodemodApplyResult) {
 	grouped := make(map[string][]report.CodemodSuggestion)
 	for _, suggestion := range suggestions {
 		grouped[suggestion.File] = append(grouped[suggestion.File], suggestion)
@@ -301,12 +271,12 @@ func prepareCodemodFiles(repoPath string, suggestions []report.CodemodSuggestion
 			failures = append(failures, report.CodemodApplyResult{File: file, Status: codemodApplyStatusFailed, PatchCount: len(fileSuggestions), Message: err.Error()})
 			continue
 		}
-		content, err := safeio.ReadFileUnder(repoPath, absPath)
+		content, err := safeio.ReadRegularFileUnderLimit(repoPath, absPath, maxCodemodTargetBytes)
 		if err != nil {
 			failures = append(failures, report.CodemodApplyResult{File: file, Status: codemodApplyStatusFailed, PatchCount: len(fileSuggestions), Message: err.Error()})
 			continue
 		}
-		info, err := os.Stat(absPath)
+		info, err := stat(absPath)
 		if err != nil {
 			failures = append(failures, report.CodemodApplyResult{File: file, Status: codemodApplyStatusFailed, PatchCount: len(fileSuggestions), Message: err.Error()})
 			continue
@@ -539,27 +509,6 @@ func sortCodemodApplyResults(results []report.CodemodApplyResult) {
 		}
 		return results[i].PatchCount < results[j].PatchCount
 	})
-}
-
-func uniqueSortedStrings(values []string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(values))
-	unique := make([]string, 0, len(values))
-	for _, value := range values {
-		trimmed := strings.TrimSpace(value)
-		if trimmed == "" {
-			continue
-		}
-		if _, ok := seen[trimmed]; ok {
-			continue
-		}
-		seen[trimmed] = struct{}{}
-		unique = append(unique, trimmed)
-	}
-	sort.Strings(unique)
-	return unique
 }
 
 func sanitizeArtifactName(value string) string {

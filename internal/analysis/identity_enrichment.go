@@ -1,8 +1,8 @@
 package analysis
 
 import (
+	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -13,7 +13,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/pelletier/go-toml/v2"
 	"golang.org/x/mod/modfile"
 	"gopkg.in/yaml.v3"
 
@@ -25,32 +24,44 @@ import (
 	"github.com/ben-ranford/lopper/internal/safeio"
 )
 
+// Identity evidence is optional. A large input is recorded as unavailable
+// through the same diagnostics as other read errors.
 const (
-	identityStatusDeclared    = "declared"
-	identityStatusResolved    = "resolved"
-	identityStatusUnknown     = "unknown"
-	identityStatusConflicting = "conflicting"
-	identityPURLUnavailable   = "unavailable"
-	identityDiscoveryFailed   = "discovery failed"
-	identityReadFailed        = "read failed"
-	identityParseFailed       = "parse failed"
-	identityInvalidXML        = "invalid XML"
-	goModFileName             = "go.mod"
-	goWorkFileName            = "go.work"
-	nodePackageManifestFile   = "package.json"
-	npmAliasPrefix            = "npm:"
-	packageLockFileName       = "package-lock.json"
-	pnpmLockFileName          = "pnpm-lock.yaml"
-	poetryLockFileName        = "poetry.lock"
-	pythonPipfileName         = "Pipfile"
-	pythonProjectFileName     = "pyproject.toml"
-	cargoManifestFileName     = "Cargo.toml"
-	cargoLockFileName         = "Cargo.lock"
-	kotlinAndroidLanguageName = "kotlin-android"
-	uvLockFileName            = "uv.lock"
-	dotnetCentralFileName     = "Directory.Packages.props"
-	dotnetLockFileName        = "packages.lock.json"
-	carthageResolvedFileName  = "Cartfile.resolved"
+	maxIdentityGoBytes         = 2 << 20
+	maxIdentityManifestBytes   = 2 << 20
+	maxIdentityJSManifestBytes = 1 << 20
+	maxIdentityMSBuildBytes    = 4 << 20
+	maxIdentityLockBytes       = 16 << 20
+	maxIdentityJSLockBytes     = 32 << 20
+)
+
+const (
+	identityStatusDeclared      = "declared"
+	identityStatusResolved      = "resolved"
+	identityStatusUnknown       = "unknown"
+	identityStatusConflicting   = "conflicting"
+	identityPURLUnavailable     = "unavailable"
+	identityDiscoveryFailed     = "discovery failed"
+	identityReadFailed          = "read failed"
+	identityParseFailed         = "parse failed"
+	identityInvalidXML          = "invalid XML"
+	identityAnnotationOperation = "identity annotation"
+	goModFileName               = "go.mod"
+	goWorkFileName              = "go.work"
+	nodePackageManifestFile     = "package.json"
+	npmAliasPrefix              = "npm:"
+	packageLockFileName         = "package-lock.json"
+	pnpmLockFileName            = "pnpm-lock.yaml"
+	poetryLockFileName          = "poetry.lock"
+	pythonPipfileName           = "Pipfile"
+	pythonProjectFileName       = "pyproject.toml"
+	cargoManifestFileName       = "Cargo.toml"
+	cargoLockFileName           = "Cargo.lock"
+	kotlinAndroidLanguageName   = "kotlin-android"
+	uvLockFileName              = "uv.lock"
+	dotnetCentralFileName       = "Directory.Packages.props"
+	dotnetLockFileName          = "packages.lock.json"
+	carthageResolvedFileName    = "Cartfile.resolved"
 )
 
 type identityEvidence struct {
@@ -88,28 +99,31 @@ type dependencyIdentityState struct {
 }
 
 type identityManifestSnapshot struct {
-	goModFiles         []string
-	goWorkFiles        []string
-	jsLockfiles        []string
-	pythonFiles        []string
-	pomFiles           []string
-	gradleBuildFiles   []string
-	gradleLockFiles    []string
-	swiftFiles         []string
-	podLockFiles       []string
-	carthageLockFiles  []string
-	cargoManifestFiles []string
-	cargoLockFiles     []string
-	dotnetProjectFiles []string
-	dotnetCentralFiles []string
-	dotnetLockFiles    []string
-	composerFiles      []string
-	pubFiles           []string
-	rubyFiles          []string
-	elixirFiles        []string
+	goModFiles                []string
+	goWorkFiles               []string
+	jsLockfiles               []string
+	pythonFiles               []string
+	pomFiles                  []string
+	gradleBuildFiles          []string
+	gradleLockFiles           []string
+	gradleNonRegular          map[string]fs.FileMode
+	gradleRegularCatalogFiles []string
+	swiftFiles                []string
+	podLockFiles              []string
+	carthageLockFiles         []string
+	cargoManifestFiles        []string
+	cargoLockFiles            []string
+	dotnetProjectFiles        []string
+	dotnetCentralFiles        []string
+	dotnetLockFiles           []string
+	composerFiles             []string
+	pubFiles                  []string
+	rubyFiles                 []string
+	elixirFiles               []string
 }
 
 type identityEvidenceLanguages struct {
+	maven    []report.MavenManifest
 	python   bool
 	dotnet   bool
 	composer bool
@@ -119,10 +133,30 @@ type identityEvidenceLanguages struct {
 }
 
 func annotateDependencyIdentities(repoPath string, reportData *report.Report) {
-	if reportData == nil || len(reportData.Dependencies) == 0 {
+	annotateDependencyIdentitiesWithContext(context.Background(), repoPath, reportData)
+}
+func annotateDependencyIdentitiesWithContext(ctx context.Context, repoPath string, reportData *report.Report) {
+	if err := annotateDependencyIdentitiesChecked(ctx, repoPath, reportData, identityDiscoveryPolicy{}); err != nil {
 		return
 	}
+}
+func annotateDependencyIdentitiesChecked(ctx context.Context, repoPath string, reportData *report.Report, policy identityDiscoveryPolicy) error {
+	if reportData == nil {
+		return nil
+	}
+	defer func() {
+		// Python manifest documents are adapter/cache artifacts. Once identity
+		// enrichment has consumed them, don't retain their decoded contents in
+		// the report returned to callers.
+		clearMavenEvidence(reportData)
+		reportData.PythonManifests = nil
+		reportData.PythonManifestCatalog = false
+	}()
+	if len(reportData.Dependencies) == 0 && policy.limit == 0 {
+		return nil
+	}
 	languages := identityEvidenceLanguages{
+		maven:    reportData.MavenManifests,
 		python:   hasDependencyLanguage(reportData.Dependencies, "python"),
 		dotnet:   hasDependencyLanguage(reportData.Dependencies, "dotnet"),
 		composer: hasDependencyLanguage(reportData.Dependencies, "php"),
@@ -130,15 +164,43 @@ func annotateDependencyIdentities(repoPath string, reportData *report.Report) {
 		ruby:     hasDependencyLanguage(reportData.Dependencies, "ruby"),
 		elixir:   hasDependencyLanguage(reportData.Dependencies, "elixir"),
 	}
-	index, warnings := collectIdentityEvidence(repoPath, languages)
-	for i := range reportData.Dependencies {
-		dep := &reportData.Dependencies[i]
-		evidence := identityEvidenceForDependency(index, *dep)
-		dep.Identity = buildDependencyIdentity(*dep, evidence)
+	if reportData.PythonManifestCatalog {
+		languages.python = false
 	}
-	reportData.Warnings = sortedUnique(append(reportData.Warnings, warnings...))
+	index, warnings, err := collectIdentityEvidenceChecked(ctx, repoPath, languages, policy)
+	if err != nil {
+		return err
+	}
+	if reportData.PythonManifestCatalog {
+		collector := newIdentityWarningCollector(repoPath)
+		collectPythonCatalogEvidence(ctx, repoPath, index, reportData.PythonManifests, collector)
+		warnings = append(warnings, collector.list()...)
+	}
+	identities := make([]*report.DependencyIdentity, len(reportData.Dependencies))
+	for i := range reportData.Dependencies {
+		if ctx.Err() != nil {
+			return shared.GradleDiscoveryFailure(repoPath, identityAnnotationOperation, ctx.Err())
+		}
+		dep := &reportData.Dependencies[i]
+		evidence := identityEvidenceForDependencyWithContext(ctx, index, *dep)
+		identity := buildDependencyIdentityWithContext(ctx, *dep, evidence)
+		if ctx.Err() != nil {
+			return shared.GradleDiscoveryFailure(repoPath, identityAnnotationOperation, ctx.Err())
+		}
+		identities[i] = identity
+		if policy.limit == 0 {
+			dep.Identity = identity
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return shared.GradleDiscoveryFailure(repoPath, identityAnnotationOperation, err)
+	}
+	for i := range reportData.Dependencies {
+		reportData.Dependencies[i].Identity = identities[i]
+	}
+	reportData.Warnings = uniqueSorted(append(reportData.Warnings, warnings...))
+	return nil
 }
-
 func hasDependencyLanguage(dependencies []report.DependencyReport, language string) bool {
 	for _, dependency := range dependencies {
 		if strings.EqualFold(strings.TrimSpace(dependency.Language), language) {
@@ -149,71 +211,112 @@ func hasDependencyLanguage(dependencies []report.DependencyReport, language stri
 }
 
 func collectIdentityEvidence(repoPath string, languages identityEvidenceLanguages) (identityIndex, []string) {
+	return collectIdentityEvidenceWithContext(context.Background(), repoPath, languages)
+}
+func collectIdentityEvidenceWithContext(ctx context.Context, repoPath string, languages identityEvidenceLanguages) (identityIndex, []string) {
+	index, warnings, err := collectIdentityEvidenceChecked(ctx, repoPath, languages, identityDiscoveryPolicy{})
+	if err != nil && ctx.Err() == nil {
+		warnings = append(warnings, err.Error())
+	}
+	return index, warnings
+}
+func collectIdentityEvidenceChecked(ctx context.Context, repoPath string, languages identityEvidenceLanguages, policy identityDiscoveryPolicy) (identityIndex, []string, error) {
 	index := identityIndex{}
 	warnings := newIdentityWarningCollector(repoPath)
-	snapshot := discoverIdentityManifestSnapshot(repoPath, warnings)
-	if languages.python {
-		discoverPythonIdentityManifests(repoPath, &snapshot, warnings)
+	snapshot, err := identitySnapshotForPolicy(ctx, repoPath, warnings, policy)
+	if err != nil {
+		return nil, nil, err
 	}
+	discoverDedicatedIdentitySnapshot(ctx, repoPath, languages, &snapshot, warnings)
+	collectGoIdentityEvidenceFromSnapshot(ctx, repoPath, index, snapshot, warnings)
+	collectJSIdentityEvidenceFromSnapshotWithContext(ctx, repoPath, index, snapshot, warnings)
+	if ctx.Err() != nil {
+		return identityEvidenceResult(ctx, repoPath, index, warnings, policy)
+	}
+	if languages.python {
+		collectPythonIdentityEvidenceFromPaths(ctx, repoPath, index, snapshot.pythonFiles, warnings)
+	}
+	if err := collectJVMIdentityForPolicy(ctx, repoPath, index, snapshot, warnings, languages.maven, policy.limit > 0); err != nil {
+		return nil, nil, err
+	}
+	collectSwiftIdentityEvidenceFromPaths(ctx, repoPath, index, snapshot.swiftFiles, snapshot.podLockFiles, snapshot.carthageLockFiles, warnings)
+	collectCargoIdentityEvidenceFromSnapshot(ctx, repoPath, index, snapshot, warnings)
 	if languages.dotnet {
-		discoverDotNetIdentityManifests(repoPath, &snapshot, warnings)
+		collectDotNetIdentityEvidenceFromSnapshot(ctx, repoPath, index, snapshot, warnings)
 	}
 	if languages.composer {
-		discoverComposerIdentityManifests(repoPath, &snapshot, warnings)
+		collectComposerIdentityEvidenceFromPaths(ctx, repoPath, index, snapshot.composerFiles, warnings)
 	}
 	if languages.pub {
-		discoverPubIdentityManifests(repoPath, &snapshot, warnings)
+		collectPubIdentityEvidenceFromPaths(ctx, repoPath, index, snapshot.pubFiles, warnings)
 	}
 	if languages.ruby {
-		discoverRubyIdentityManifests(repoPath, &snapshot, warnings)
+		collectRubyIdentityEvidenceFromPaths(ctx, repoPath, index, snapshot.rubyFiles, warnings)
 	}
 	if languages.elixir {
-		discoverElixirIdentityManifests(repoPath, &snapshot, warnings)
+		collectElixirIdentityEvidenceFromPaths(ctx, repoPath, index, snapshot.elixirFiles, warnings)
+	}
+	return identityEvidenceResult(ctx, repoPath, index, warnings, policy)
+}
+
+func identityEvidenceResult(ctx context.Context, repoPath string, index identityIndex, warnings *identityWarningCollector, policy identityDiscoveryPolicy) (identityIndex, []string, error) {
+	if err := ctx.Err(); err != nil && policy.limit > 0 {
+		return nil, nil, shared.GradleDiscoveryFailure(repoPath, "identity", err)
+	}
+	return index, warnings.list(), ctx.Err()
+}
+
+func discoverDedicatedIdentitySnapshot(ctx context.Context, repoPath string, languages identityEvidenceLanguages, snapshot *identityManifestSnapshot, warnings *identityWarningCollector) {
+	if languages.python {
+		discoverPythonIdentityManifestsWithContext(ctx, repoPath, snapshot, warnings)
+	}
+	if languages.dotnet {
+		discoverDotNetIdentityManifestsWithContext(ctx, repoPath, snapshot, warnings)
+	}
+	if languages.composer {
+		discoverComposerIdentityManifests(repoPath, snapshot, warnings)
+	}
+	if languages.pub {
+		discoverPubIdentityManifestsWithContext(ctx, repoPath, snapshot, warnings)
+	}
+	if languages.ruby {
+		discoverRubyIdentityManifestsWithContext(ctx, repoPath, snapshot, warnings)
+	}
+	if languages.elixir {
+		discoverElixirIdentityManifestsWithContext(ctx, repoPath, snapshot, warnings)
 	}
 	if languages.hasDedicatedDiscovery() {
-		sortIdentityManifestSnapshot(&snapshot)
+		sortIdentityManifestSnapshot(snapshot)
 	}
-	collectGoIdentityEvidenceFromSnapshot(repoPath, index, snapshot, warnings)
-	collectJSIdentityEvidenceFromSnapshot(repoPath, index, snapshot, warnings)
-	if languages.python {
-		collectPythonIdentityEvidenceFromPaths(repoPath, index, snapshot.pythonFiles, warnings)
-	}
-	collectJVMIdentityEvidenceFromSnapshot(repoPath, index, snapshot, warnings)
-	collectSwiftIdentityEvidenceFromPaths(repoPath, index, snapshot.swiftFiles, snapshot.podLockFiles, snapshot.carthageLockFiles, warnings)
-	collectCargoIdentityEvidenceFromSnapshot(repoPath, index, snapshot, warnings)
-	if languages.dotnet {
-		collectDotNetIdentityEvidenceFromSnapshot(repoPath, index, snapshot, warnings)
-	}
-	if languages.composer {
-		collectComposerIdentityEvidenceFromPaths(repoPath, index, snapshot.composerFiles, warnings)
-	}
-	if languages.pub {
-		collectPubIdentityEvidenceFromPaths(repoPath, index, snapshot.pubFiles, warnings)
-	}
-	if languages.ruby {
-		collectRubyIdentityEvidenceFromPaths(repoPath, index, snapshot.rubyFiles, warnings)
-	}
-	if languages.elixir {
-		collectElixirIdentityEvidenceFromPaths(repoPath, index, snapshot.elixirFiles, warnings)
-	}
-	return index, warnings.list()
 }
 
 func (l *identityEvidenceLanguages) hasDedicatedDiscovery() bool {
 	return l.python || l.dotnet || l.composer || l.pub || l.ruby || l.elixir
 }
 
+const maxIdentityDiscoveryFiles = 100000
+
+func walkIdentityFiles(ctx context.Context, repo string, warnings *identityWarningCollector, skip func(string) bool, visit fs.WalkDirFunc) error {
+	return walkIdentityFilesWithinLimit(ctx, repo, warnings, maxIdentityDiscoveryFiles, skip, visit)
+}
+
+func walkIdentityFilesWithinLimit(ctx context.Context, repo string, warnings *identityWarningCollector, limit int, skip func(string) bool, visit fs.WalkDirFunc) error {
+	truncated, err := shared.WalkRepoFilesWithErrors(ctx, repo, limit, skip, func(path string, entry fs.DirEntry) error { return visit(path, entry, nil) }, func(path string, err error) error { return visit(path, nil, err) })
+	if truncated {
+		warnings.append(fmt.Sprintf("identity manifest discovery truncated for %s: exceeds %d files", relativeIdentitySource(repo, repo), limit))
+	}
+	return err
+}
+
 func discoverIdentityManifestSnapshot(repoPath string, warnings *identityWarningCollector) identityManifestSnapshot {
+	return discoverIdentityManifestSnapshotWithContext(context.Background(), repoPath, warnings)
+}
+
+func discoverIdentityManifestSnapshotWithContext(ctx context.Context, repoPath string, warnings *identityWarningCollector) identityManifestSnapshot {
 	snapshot := identityManifestSnapshot{}
-	if err := filepath.WalkDir(repoPath, func(path string, entry fs.DirEntry, err error) error {
+	if err := walkIdentityFiles(ctx, repoPath, warnings, shouldSkipIdentityDir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			warnings.addFailure("discovery", path, identityDiscoveryFailed, err)
-			return nil
-		}
-		if entry.IsDir() {
-			if path != repoPath && shouldSkipIdentityDir(entry.Name()) {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		rel := relativeIdentitySource(repoPath, path)
@@ -254,7 +357,11 @@ func recordDiscoveredIdentityManifest(snapshot *identityManifestSnapshot, relPat
 }
 
 func discoverPythonIdentityManifests(repoPath string, snapshot *identityManifestSnapshot, warnings *identityWarningCollector) {
-	snapshot.pythonFiles = append(snapshot.pythonFiles, discoverAdapterIdentityManifests(repoPath, warnings, pythonlang.ShouldSkipDirectory, isPythonIdentityManifest)...)
+	discoverPythonIdentityManifestsWithContext(context.Background(), repoPath, snapshot, warnings)
+}
+
+func discoverPythonIdentityManifestsWithContext(ctx context.Context, repoPath string, snapshot *identityManifestSnapshot, warnings *identityWarningCollector) {
+	snapshot.pythonFiles = append(snapshot.pythonFiles, discoverAdapterIdentityManifestsWithContext(ctx, repoPath, warnings, pythonlang.ShouldSkipDirectory, isPythonIdentityManifest)...)
 }
 
 func discoverComposerIdentityManifests(repoPath string, snapshot *identityManifestSnapshot, warnings *identityWarningCollector) {
@@ -270,21 +377,15 @@ func discoverComposerIdentityManifests(repoPath string, snapshot *identityManife
 	}
 }
 
-func discoverPubIdentityManifests(repoPath string, snapshot *identityManifestSnapshot, warnings *identityWarningCollector) {
-	snapshot.pubFiles = append(snapshot.pubFiles, discoverAdapterIdentityManifests(repoPath, warnings, dartlang.ShouldSkipDirectory, isPubIdentityManifest)...)
+func discoverPubIdentityManifestsWithContext(ctx context.Context, repoPath string, snapshot *identityManifestSnapshot, warnings *identityWarningCollector) {
+	snapshot.pubFiles = append(snapshot.pubFiles, discoverAdapterIdentityManifestsWithContext(ctx, repoPath, warnings, dartlang.ShouldSkipDirectory, isPubIdentityManifest)...)
 }
 
-func discoverAdapterIdentityManifests(repoPath string, warnings *identityWarningCollector, shouldSkip func(string) bool, isManifest func(string) bool) []string {
+func discoverAdapterIdentityManifestsWithContext(ctx context.Context, repoPath string, warnings *identityWarningCollector, shouldSkip, isManifest func(string) bool) []string {
 	paths := make([]string, 0)
-	if err := filepath.WalkDir(repoPath, func(path string, entry fs.DirEntry, err error) error {
+	if err := walkIdentityFiles(ctx, repoPath, warnings, shouldSkip, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			warnings.addFailure("discovery", path, identityDiscoveryFailed, err)
-			return nil
-		}
-		if entry.IsDir() {
-			if path != repoPath && shouldSkip(entry.Name()) {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		if isManifest(entry.Name()) {
@@ -315,16 +416,10 @@ func isPubIdentityManifest(name string) bool {
 	}
 }
 
-func discoverDotNetIdentityManifests(repoPath string, snapshot *identityManifestSnapshot, warnings *identityWarningCollector) {
-	if err := filepath.WalkDir(repoPath, func(path string, entry fs.DirEntry, err error) error {
+func discoverDotNetIdentityManifestsWithContext(ctx context.Context, repoPath string, snapshot *identityManifestSnapshot, warnings *identityWarningCollector) {
+	if err := walkIdentityFiles(ctx, repoPath, warnings, shouldSkipDotNetIdentityDir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			warnings.addFailure("discovery", path, identityDiscoveryFailed, err)
-			return nil
-		}
-		if entry.IsDir() {
-			if path != repoPath && shouldSkipDotNetIdentityDir(entry.Name()) {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		recordDiscoveredDotNetIdentityManifest(snapshot, relativeIdentitySource(repoPath, path), path, entry.Name())
@@ -382,9 +477,15 @@ func sortIdentityManifestSnapshot(snapshot *identityManifestSnapshot) {
 	sort.Strings(snapshot.elixirFiles)
 }
 
-func buildDependencyIdentity(dep report.DependencyReport, evidence []identityEvidence) *report.DependencyIdentity {
+func buildDependencyIdentityWithContext(ctx context.Context, dep report.DependencyReport, evidence []identityEvidence) *report.DependencyIdentity {
+	if ctx.Err() != nil {
+		return nil
+	}
 	state := newDependencyIdentityState(dep, len(evidence))
 	for _, item := range evidence {
+		if ctx.Err() != nil {
+			return nil
+		}
 		state.apply(item)
 	}
 	state.resolveCoordinates()
@@ -401,7 +502,7 @@ func buildDependencyIdentity(dep report.DependencyReport, evidence []identityEvi
 		PURLStatus:    purlStatus,
 		Source:        state.sourceOrDefault(),
 		Confidence:    state.confidence,
-		Evidence:      sortedUnique(state.evidenceLabels),
+		Evidence:      uniqueSorted(state.evidenceLabels),
 		Conflicts:     state.conflicts,
 	}
 }
@@ -566,14 +667,14 @@ func canonicalIdentityEcosystem(languageID, ecosystem string) string {
 	return report.CanonicalPackageEcosystem(ecosystemForLanguage(languageID))
 }
 
-func identityEvidenceForDependency(index identityIndex, dep report.DependencyReport) []identityEvidence {
+func identityEvidenceForDependencyWithContext(ctx context.Context, index identityIndex, dep report.DependencyReport) []identityEvidence {
 	if key, ok := qualifiedIdentityLookupKey(dep); ok {
 		if evidence := index[key]; len(evidence) != 0 {
 			return evidence
 		}
 	}
 	evidence := index[identityKey(dep.Language, dep.Name)]
-	if !isQualifiedIdentityRequired(dep.Language, evidence) {
+	if !isQualifiedIdentityRequiredWithContext(ctx, dep.Language, evidence) {
 		return evidence
 	}
 	return nil
@@ -614,12 +715,19 @@ func parseQualifiedMavenName(value string) (string, string, bool) {
 }
 
 func isQualifiedIdentityRequired(languageID string, evidence []identityEvidence) bool {
+	return isQualifiedIdentityRequiredWithContext(context.Background(), languageID, evidence)
+}
+
+func isQualifiedIdentityRequiredWithContext(ctx context.Context, languageID string, evidence []identityEvidence) bool {
 	languageID = strings.ToLower(strings.TrimSpace(languageID))
 	if (languageID != "jvm" && languageID != kotlinAndroidLanguageName) || len(evidence) < 2 {
 		return false
 	}
 	namespaces := map[string]struct{}{}
 	for _, item := range evidence {
+		if ctx.Err() != nil {
+			return true
+		}
 		namespace := normalizeIdentityName(item.Namespace)
 		if namespace == "" {
 			continue
@@ -718,96 +826,12 @@ func confidenceRank(value string) int {
 }
 
 func packageURL(ecosystem, namespace, name, version string) string {
-	ecosystem = report.CanonicalPackageEcosystem(ecosystem)
-	namespace = strings.TrimSpace(namespace)
-	name = strings.TrimSpace(name)
-	version = strings.TrimSpace(version)
-	if ecosystem == "" || name == "" || version == "" {
-		return ""
-	}
-	namespace, name = normalizedPURLCoordinates(ecosystem, namespace, name)
-	if purl, ok := scopedNPMPackageURL(ecosystem, namespace, name, version); ok {
-		return purl
-	}
-	if namespace == "" {
-		return canonicalPackageURL(ecosystem, name, version)
-	}
-	return namespacedPackageURL(ecosystem, namespace, name, version)
-}
-
-func normalizedPURLCoordinates(ecosystem, namespace, name string) (string, string) {
-	if ecosystem == "composer" && namespace == "" {
-		vendor, packageName, ok := strings.Cut(name, "/")
-		if ok && vendor != "" && packageName != "" {
-			return vendor, packageName
-		}
-	}
-	if ecosystem == "golang" && namespace == "" {
-		return splitPURLNamespaceName(name)
-	}
-	return namespace, name
-}
-
-func scopedNPMPackageURL(ecosystem, namespace, name, version string) (string, bool) {
-	if ecosystem != "npm" || namespace != "" || !strings.HasPrefix(name, "@") {
-		return "", false
-	}
-	scope, pkg, ok := strings.Cut(name, "/")
-	if !ok || scope == "" || pkg == "" {
-		return "", false
-	}
-	return "pkg:npm/" + escapeNPMScopePURL(scope) + "/" + escapePURL(pkg) + "@" + escapePURL(version), true
-}
-
-func namespacedPackageURL(ecosystem, namespace, name, version string) string {
-	if ecosystem == "golang" {
-		return report.CanonicalPURL("pkg:" + escapePURL(ecosystem) + "/" + escapePURLPathSegments(namespace, name) + "@" + escapePURL(version))
-	}
-	return "pkg:" + escapePURL(ecosystem) + "/" + escapePURL(namespace) + "/" + escapePURL(name) + "@" + escapePURL(version)
-}
-
-func canonicalPackageURL(ecosystem, name, version string) string {
-	purl := "pkg:" + escapePURL(ecosystem) + "/" + escapePURL(name) + "@" + escapePURL(version)
-	if ecosystem == "golang" {
-		return report.CanonicalPURL(purl)
-	}
-	return purl
-}
-
-func splitPURLNamespaceName(name string) (string, string) {
-	name = strings.TrimSpace(name)
-	lastSlash := strings.LastIndexByte(name, '/')
-	if lastSlash <= 0 || lastSlash+1 >= len(name) {
-		return "", name
-	}
-	return name[:lastSlash], name[lastSlash+1:]
-}
-
-func escapePURLPathSegments(namespace, name string) string {
-	segments := make([]string, 0, strings.Count(namespace, "/")+1)
-	for _, segment := range strings.Split(strings.TrimSpace(namespace), "/") {
-		if segment == "" {
-			continue
-		}
-		segments = append(segments, escapePURL(segment))
-	}
-	if trimmedName := strings.TrimSpace(name); trimmedName != "" {
-		segments = append(segments, escapePURL(trimmedName))
-	}
-	return strings.Join(segments, "/")
-}
-
-func escapePURL(value string) string {
-	return strings.ReplaceAll(url.PathEscape(strings.TrimSpace(value)), "+", "%2B")
-}
-
-func escapeNPMScopePURL(value string) string {
-	return strings.ReplaceAll(escapePURL(value), "@", "%40")
+	return report.BuildCanonicalPURL(ecosystem, namespace, name, version)
 }
 
 func collectGoIdentityEvidence(repoPath string, index identityIndex) {
 	snapshot := discoverIdentityManifestSnapshot(repoPath, nil)
-	collectGoIdentityEvidenceFromSnapshot(repoPath, index, snapshot, nil)
+	collectGoIdentityEvidenceFromSnapshot(context.Background(), repoPath, index, snapshot, nil)
 }
 
 type goWorkspaceReplacements struct {
@@ -816,14 +840,17 @@ type goWorkspaceReplacements struct {
 	replacementsUncertain bool
 }
 
-func collectGoIdentityEvidenceFromSnapshot(repoPath string, index identityIndex, snapshot identityManifestSnapshot, warnings *identityWarningCollector) {
-	workspaces := loadGoWorkspaceReplacements(repoPath, snapshot.goWorkFiles, warnings)
-	collectGoIdentityEvidenceFromPaths(repoPath, index, snapshot.goModFiles, workspaces, warnings)
+func collectGoIdentityEvidenceFromSnapshot(ctx context.Context, repoPath string, index identityIndex, snapshot identityManifestSnapshot, warnings *identityWarningCollector) {
+	workspaces := loadGoWorkspaceReplacements(ctx, repoPath, snapshot.goWorkFiles, warnings)
+	collectGoIdentityEvidenceFromPaths(ctx, repoPath, index, snapshot.goModFiles, workspaces, warnings)
 }
 
-func collectGoIdentityEvidenceFromPaths(repoPath string, index identityIndex, paths []string, workspaces []goWorkspaceReplacements, warnings *identityWarningCollector) {
+func collectGoIdentityEvidenceFromPaths(ctx context.Context, repoPath string, index identityIndex, paths []string, workspaces []goWorkspaceReplacements, warnings *identityWarningCollector) {
 	for _, path := range paths {
-		data, err := safeio.ReadFileUnder(repoPath, path)
+		if ctx.Err() != nil {
+			return
+		}
+		data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityGoBytes)
 		if err != nil {
 			warnings.addFailure("read", path, identityReadFailed, err)
 			continue
@@ -852,10 +879,13 @@ func collectGoIdentityEvidenceFromPaths(repoPath string, index identityIndex, pa
 	}
 }
 
-func loadGoWorkspaceReplacements(repoPath string, paths []string, warnings *identityWarningCollector) []goWorkspaceReplacements {
+func loadGoWorkspaceReplacements(ctx context.Context, repoPath string, paths []string, warnings *identityWarningCollector) []goWorkspaceReplacements {
 	workspaces := make([]goWorkspaceReplacements, 0, len(paths))
 	for _, path := range paths {
-		data, err := safeio.ReadFileUnder(repoPath, path)
+		if ctx.Err() != nil {
+			return workspaces
+		}
+		data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityGoBytes)
 		if err != nil {
 			warnings.addFailure("read", path, identityReadFailed, err)
 			continue
@@ -1143,13 +1173,20 @@ func collectJSLockfileIdentityEvidence(repoPath string, index identityIndex) {
 	collectJSLockfileIdentityEvidenceFromPaths(repoPath, index, findJSLockfilePaths(repoPath), nil)
 }
 
-func collectJSIdentityEvidenceFromSnapshot(repoPath string, index identityIndex, snapshot identityManifestSnapshot, warnings *identityWarningCollector) {
-	collectRootNodeModulesIdentityEvidence(repoPath, index, warnings)
-	collectJSLockfileIdentityEvidenceFromPaths(repoPath, index, snapshot.jsLockfiles, warnings)
+func collectJSIdentityEvidenceFromSnapshotWithContext(ctx context.Context, repoPath string, index identityIndex, snapshot identityManifestSnapshot, warnings *identityWarningCollector) {
+	collectRootNodeModulesIdentityEvidenceWithContext(ctx, repoPath, index, warnings)
+	collectJSLockfileIdentityEvidenceFromPathsWithContext(ctx, repoPath, index, snapshot.jsLockfiles, warnings)
 }
 
 func collectJSLockfileIdentityEvidenceFromPaths(repoPath string, index identityIndex, paths []string, warnings *identityWarningCollector) {
+	collectJSLockfileIdentityEvidenceFromPathsWithContext(context.Background(), repoPath, index, paths, warnings)
+}
+
+func collectJSLockfileIdentityEvidenceFromPathsWithContext(ctx context.Context, repoPath string, index identityIndex, paths []string, warnings *identityWarningCollector) {
 	for _, path := range paths {
+		if ctx.Err() != nil {
+			return
+		}
 		switch filepath.Base(path) {
 		case packageLockFileName:
 			collectPackageLockIdentityEvidenceAtPath(repoPath, path, index, warnings)
@@ -1166,6 +1203,10 @@ func findJSLockfilePaths(repoPath string) []string {
 }
 
 func collectRootNodeModulesIdentityEvidence(repoPath string, index identityIndex, warnings *identityWarningCollector) {
+	collectRootNodeModulesIdentityEvidenceWithContext(context.Background(), repoPath, index, warnings)
+}
+
+func collectRootNodeModulesIdentityEvidenceWithContext(ctx context.Context, repoPath string, index identityIndex, warnings *identityWarningCollector) {
 	nodeModulesPath := filepath.Join(repoPath, "node_modules")
 	// Root node_modules package manifests require a dedicated bounded walk because
 	// repo-wide manifest discovery intentionally skips recursive node_modules trees
@@ -1176,7 +1217,7 @@ func collectRootNodeModulesIdentityEvidence(repoPath string, index identityIndex
 		}
 		return
 	}
-	if err := filepath.WalkDir(nodeModulesPath, func(path string, entry fs.DirEntry, err error) error {
+	if err := walkIdentityFiles(ctx, nodeModulesPath, warnings, func(name string) bool { return name == "node_modules" }, func(path string, entry fs.DirEntry, err error) error {
 		return collectJSIdentityEvidenceEntry(repoPath, nodeModulesPath, path, entry, err, index, warnings)
 	}); err != nil {
 		warnings.addFailure("discovery", nodeModulesPath, identityDiscoveryFailed, err)
@@ -1207,7 +1248,7 @@ func isJSIdentityPackageFile(nodeModulesPath, path string, entry fs.DirEntry) bo
 }
 
 func addJSIdentityPackageEvidence(repoPath, path string, index identityIndex, warnings *identityWarningCollector) {
-	data, readErr := safeio.ReadFileUnder(repoPath, path)
+	data, readErr := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityJSManifestBytes)
 	if readErr != nil {
 		warnings.addFailure("read", path, identityReadFailed, readErr)
 		return
@@ -1239,7 +1280,7 @@ func collectPackageLockIdentityEvidence(repoPath string, index identityIndex) in
 }
 
 func collectPackageLockIdentityEvidenceAtPath(repoPath, path string, index identityIndex, warnings *identityWarningCollector) int {
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityJSLockBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return 0
@@ -1364,7 +1405,7 @@ func packageLockScopedName(scope, segment, declaredName string) (string, bool) {
 }
 
 func collectYarnLockIdentityEvidenceAtPath(repoPath, path string, index identityIndex, warnings *identityWarningCollector) int {
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityJSLockBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return 0
@@ -1466,7 +1507,7 @@ func collectPNPMLockIdentityEvidence(repoPath string, index identityIndex) int {
 }
 
 func collectPNPMLockIdentityEvidenceAtPath(repoPath, path string, index identityIndex, warnings *identityWarningCollector) int {
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityJSLockBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return 0
@@ -1590,24 +1631,10 @@ func parsePNPMAliasReference(value string) (string, string, bool) {
 		name = reference[:versionAt]
 		version = reference[versionAt+1:]
 	}
-	if !validPNPMAliasTarget(name) {
+	if !report.ValidNPMPackageName(name) {
 		return "", "", false
 	}
 	return name, version, true
-}
-
-func validPNPMAliasTarget(name string) bool {
-	if name == "" || strings.ContainsAny(name, " \t\r\n") {
-		return false
-	}
-	if !strings.HasPrefix(name, "@") {
-		return !strings.ContainsAny(name, "@/")
-	}
-	scope, packageName, ok := strings.Cut(name, "/")
-	if !ok || len(scope) <= 1 || packageName == "" {
-		return false
-	}
-	return !strings.Contains(scope[1:], "@") && !strings.ContainsAny(packageName, "@/")
 }
 
 func normalizePNPMLockVersion(version, name string) string {
@@ -1755,11 +1782,14 @@ func collectPythonIdentityEvidence(repoPath string, index identityIndex) {
 	snapshot := identityManifestSnapshot{}
 	discoverPythonIdentityManifests(repoPath, &snapshot, nil)
 	sort.Strings(snapshot.pythonFiles)
-	collectPythonIdentityEvidenceFromPaths(repoPath, index, snapshot.pythonFiles, nil)
+	collectPythonIdentityEvidenceFromPaths(context.Background(), repoPath, index, snapshot.pythonFiles, nil)
 }
 
-func collectPythonIdentityEvidenceFromPaths(repoPath string, index identityIndex, paths []string, warnings *identityWarningCollector) {
+func collectPythonIdentityEvidenceFromPaths(ctx context.Context, repoPath string, index identityIndex, paths []string, warnings *identityWarningCollector) {
 	for _, path := range paths {
+		if ctx.Err() != nil {
+			return
+		}
 		switch filepath.Base(path) {
 		case poetryLockFileName, uvLockFileName:
 			collectPythonTOMLLockEvidence(repoPath, path, index, warnings)
@@ -1770,6 +1800,9 @@ func collectPythonIdentityEvidenceFromPaths(repoPath string, index identityIndex
 		}
 	}
 	for _, path := range paths {
+		if ctx.Err() != nil {
+			return
+		}
 		switch filepath.Base(path) {
 		case pythonProjectFileName:
 			collectPyprojectManifestEvidence(repoPath, path, index, warnings)
@@ -1780,16 +1813,13 @@ func collectPythonIdentityEvidenceFromPaths(repoPath string, index identityIndex
 }
 
 func collectPythonTOMLLockEvidence(repoPath, path string, index identityIndex, warnings *identityWarningCollector) {
-	data, err := safeio.ReadFileUnderLimit(repoPath, path, pythonlang.PackagingReadLimitBytes)
-	if err != nil {
-		warnings.addFailure("read", path, identityReadFailed, err)
-		return
+	document, ok := readPythonManifestDocument(repoPath, path, warnings)
+	if ok {
+		collectPythonTOMLLockDocument(repoPath, path, index, document)
 	}
-	var doc map[string]any
-	if err := toml.Unmarshal(data, &doc); err != nil {
-		warnings.addFailure("parse", path, identityParseFailed, err)
-		return
-	}
+}
+
+func collectPythonTOMLLockDocument(repoPath, path string, index identityIndex, doc map[string]any) {
 	source := relativeIdentitySource(repoPath, path)
 	packages, _ := doc["package"].([]any)
 	for _, entry := range packages {
@@ -1804,52 +1834,26 @@ func collectPythonTOMLLockEvidence(repoPath, path string, index identityIndex, w
 }
 
 func collectPipfileLockEvidence(repoPath, path string, index identityIndex, warnings *identityWarningCollector) {
-	data, err := safeio.ReadFileUnderLimit(repoPath, path, pythonlang.PackagingReadLimitBytes)
-	if err != nil {
-		warnings.addFailure("read", path, identityReadFailed, err)
-		return
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(data, &doc); err != nil {
-		warnings.addFailure("parse", path, identityParseFailed, err)
-		return
-	}
-	source := relativeIdentitySource(repoPath, path)
-	for _, section := range []string{"default", "develop"} {
-		raw, ok := doc[section]
-		if !ok {
-			continue
-		}
-		var packages map[string]struct {
-			Version string `json:"version"`
-		}
-		if err := json.Unmarshal(raw, &packages); err != nil {
-			warnings.addSectionParseFailure(path, section)
-			continue
-		}
-		for name, item := range packages {
-			version := strings.TrimPrefix(strings.TrimSpace(item.Version), "==")
-			addPythonEvidence(index, name, version, source, "high")
-		}
+	document, ok := readPythonManifestDocument(repoPath, path, warnings)
+	if ok {
+		collectPipfileLockDocument(repoPath, path, index, document, warnings)
 	}
 }
 
-var requirementVersionPattern = regexp.MustCompile(`^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[A-Za-z0-9._,\s-]+\])?\s*==\s*([^;\s#]+)`)
-
 func collectRequirementsEvidence(repoPath, path string, index identityIndex, warnings *identityWarningCollector) {
-	data, err := safeio.ReadFileUnderLimit(repoPath, path, pythonlang.PackagingReadLimitBytes)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, pythonlang.PackagingReadLimitBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return
 	}
+	collectRequirementsContent(repoPath, path, index, string(data))
+}
+
+func collectRequirementsContent(repoPath, path string, index identityIndex, data string) {
 	source := relativeIdentitySource(repoPath, path)
-	for _, line := range strings.Split(string(data), "\n") {
-		matches := requirementVersionPattern.FindStringSubmatch(line)
-		if len(matches) != 4 {
-			continue
-		}
-		addPythonEvidence(index, matches[1], matches[3], source, "medium")
-	}
+	pythonlang.VisitRequirementIdentityPins(data, func(name, version string) {
+		addPythonEvidence(index, name, version, source, "medium")
+	})
 }
 
 func addPythonEvidence(index identityIndex, name, version, source, confidence string) {
@@ -1865,49 +1869,30 @@ func addPythonEvidence(index identityIndex, name, version, source, confidence st
 }
 
 func collectJVMIdentityEvidence(repoPath string, index identityIndex) {
-	collectJVMIdentityEvidenceFromSnapshot(repoPath, index, discoverIdentityManifestSnapshot(repoPath, nil), nil)
+	collectJVMIdentityEvidenceFromSnapshot(context.Background(), repoPath, index, discoverIdentityManifestSnapshot(repoPath, nil), nil)
 }
 
-func collectJVMIdentityEvidenceFromSnapshot(repoPath string, index identityIndex, snapshot identityManifestSnapshot, warnings *identityWarningCollector) {
-	for _, path := range snapshot.pomFiles {
-		collectPomIdentityEvidence(repoPath, path, index, warnings)
-	}
-	collectGradleIdentityEvidenceFromPaths(repoPath, index, snapshot.gradleBuildFiles, snapshot.gradleLockFiles, warnings)
-}
-
-type pomModel struct {
-	Properties          pomProperties   `xml:"properties"`
-	Dependencies        []pomDependency `xml:"dependencies>dependency"`
-	ManagedDependencies []pomDependency `xml:"dependencyManagement>dependencies>dependency"`
-}
-
-type pomDependency struct {
-	GroupID    string `xml:"groupId"`
-	ArtifactID string `xml:"artifactId"`
-	Version    string `xml:"version"`
-}
-
-type pomProperties struct {
-	Entries []pomProperty `xml:",any"`
-}
-
-type pomProperty struct {
-	XMLName xml.Name
-	Value   string `xml:",chardata"`
+func collectJVMIdentityEvidenceFromSnapshot(ctx context.Context, repoPath string, index identityIndex, snapshot identityManifestSnapshot, warnings *identityWarningCollector, documents ...report.MavenManifest) {
+	collectMavenCatalogEvidence(ctx, repoPath, index, snapshot.pomFiles, documents, warnings)
+	collectGradleIdentityEvidenceFromPaths(ctx, repoPath, index, snapshot.gradleBuildFiles, snapshot.gradleLockFiles, warnings)
 }
 
 func collectPomIdentityEvidence(repoPath, path string, index identityIndex, warnings *identityWarningCollector) {
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := readMavenIdentityFile(repoPath, path, shared.POMByteLimit)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return
 	}
-	var pom pomModel
-	if err := xml.Unmarshal(data, &pom); err != nil {
+	parsed, err := decodeMavenIdentityFile(data)
+	if err != nil {
 		warnings.addFailure("parse", path, identityParseFailed, err)
 		return
 	}
-	properties := pom.Properties.values()
+	addPomIdentityEvidence(parsed.IdentityPolicy(), relativeIdentitySource(repoPath, path), index)
+}
+
+func addPomIdentityEvidence(pom shared.POMConsumerView, source string, index identityIndex) {
+	properties := pom.Properties
 	managedVersions := make(map[string][]string, len(pom.ManagedDependencies))
 	for _, dep := range pom.ManagedDependencies {
 		group := resolveMavenVersion(dep.GroupID, properties)
@@ -1915,7 +1900,6 @@ func collectPomIdentityEvidence(repoPath, path string, index identityIndex, warn
 		key := mavenCoordinateKey(group, artifact)
 		managedVersions[key] = append(managedVersions[key], resolveMavenVersion(dep.Version, properties))
 	}
-	source := relativeIdentitySource(repoPath, path)
 	directCoordinates := make(map[string]struct{}, len(pom.Dependencies))
 	for _, dep := range pom.Dependencies {
 		group := resolveMavenVersion(dep.GroupID, properties)
@@ -1946,20 +1930,23 @@ func mavenCoordinateKey(group, artifact string) string {
 }
 
 func collectGradleIdentityEvidence(repoPath, path string, index identityIndex) {
-	collectGradleIdentityEvidenceFromPaths(repoPath, index, []string{path}, nil, nil)
+	collectGradleIdentityEvidenceFromPaths(context.Background(), repoPath, index, []string{path}, nil, nil)
 }
 
-func collectGradleIdentityEvidenceFromPaths(repoPath string, index identityIndex, buildPaths, lockPaths []string, warnings *identityWarningCollector) {
+func collectGradleIdentityEvidenceFromPaths(ctx context.Context, repoPath string, index identityIndex, buildPaths, lockPaths []string, warnings *identityWarningCollector) {
 	sort.Strings(buildPaths)
 	sort.Strings(lockPaths)
-	declarations := collectGradleDeclarationEvidence(repoPath, index, buildPaths, warnings)
-	collectGradleLockIdentityEvidenceFromPaths(repoPath, index, lockPaths, declarations, warnings)
+	declarations := collectGradleDeclarationEvidence(ctx, repoPath, index, buildPaths, warnings)
+	collectGradleLockIdentityEvidenceFromPaths(ctx, repoPath, index, lockPaths, declarations, warnings)
 }
 
-func collectGradleDeclarationEvidence(repoPath string, index identityIndex, buildPaths []string, warnings *identityWarningCollector) map[string]map[string]struct{} {
+func collectGradleDeclarationEvidence(ctx context.Context, repoPath string, index identityIndex, buildPaths []string, warnings *identityWarningCollector) map[string]map[string]struct{} {
 	declarations := make(map[string]map[string]struct{}, len(buildPaths))
 	for _, path := range buildPaths {
-		data, err := safeio.ReadFileUnder(repoPath, path)
+		if ctx.Err() != nil {
+			return declarations
+		}
+		data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, shared.GradleDiscoveryFileBytes)
 		if err != nil {
 			warnings.addFailure("read", path, identityReadFailed, err)
 			continue
@@ -1988,18 +1975,21 @@ func collectGradleLockIdentityEvidence(repoPath, path string, index identityInde
 		filepath.Join(filepath.Dir(path), "build.gradle"),
 		filepath.Join(filepath.Dir(path), "build.gradle.kts"),
 	}
-	declarations := collectGradleDeclarationEvidence(repoPath, identityIndex{}, buildPaths, nil)
-	collectGradleLockIdentityEvidenceFromPaths(repoPath, index, []string{path}, declarations, nil)
+	declarations := collectGradleDeclarationEvidence(context.Background(), repoPath, identityIndex{}, buildPaths, nil)
+	collectGradleLockIdentityEvidenceFromPaths(context.Background(), repoPath, index, []string{path}, declarations, nil)
 }
 
-func collectGradleLockIdentityEvidenceFromPaths(repoPath string, index identityIndex, lockPaths []string, declarations map[string]map[string]struct{}, warnings *identityWarningCollector) {
+func collectGradleLockIdentityEvidenceFromPaths(ctx context.Context, repoPath string, index identityIndex, lockPaths []string, declarations map[string]map[string]struct{}, warnings *identityWarningCollector) {
 	for _, path := range lockPaths {
+		if ctx.Err() != nil {
+			return
+		}
 		collectGradleLockIdentityEvidenceFromPath(repoPath, path, index, declarations[filepath.ToSlash(filepath.Dir(path))], warnings)
 	}
 }
 
 func collectGradleLockIdentityEvidenceFromPath(repoPath, path string, index identityIndex, declarations map[string]struct{}, warnings *identityWarningCollector) {
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityLockBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return
@@ -2041,18 +2031,6 @@ func addMavenEvidence(index identityIndex, group, artifact, version, source, sta
 	}
 }
 
-func (p *pomProperties) values() map[string]string {
-	values := make(map[string]string, len(p.Entries))
-	for _, entry := range p.Entries {
-		name := strings.TrimSpace(entry.XMLName.Local)
-		if name == "" {
-			continue
-		}
-		values[name] = strings.TrimSpace(entry.Value)
-	}
-	return values
-}
-
 func resolveMavenVersion(version string, properties map[string]string) string {
 	resolved := strings.TrimSpace(version)
 	for range 8 {
@@ -2091,17 +2069,26 @@ func mavenPropertyKey(version string) (string, bool) {
 
 func collectSwiftIdentityEvidence(repoPath string, index identityIndex) {
 	snapshot := discoverIdentityManifestSnapshot(repoPath, nil)
-	collectSwiftIdentityEvidenceFromPaths(repoPath, index, snapshot.swiftFiles, snapshot.podLockFiles, snapshot.carthageLockFiles, nil)
+	collectSwiftIdentityEvidenceFromPaths(context.Background(), repoPath, index, snapshot.swiftFiles, snapshot.podLockFiles, snapshot.carthageLockFiles, nil)
 }
 
-func collectSwiftIdentityEvidenceFromPaths(repoPath string, index identityIndex, swiftFiles, podLockFiles, carthageLockFiles []string, warnings *identityWarningCollector) {
+func collectSwiftIdentityEvidenceFromPaths(ctx context.Context, repoPath string, index identityIndex, swiftFiles, podLockFiles, carthageLockFiles []string, warnings *identityWarningCollector) {
 	for _, path := range swiftFiles {
+		if ctx.Err() != nil {
+			return
+		}
 		collectSwiftPackageResolvedEvidence(repoPath, path, index, warnings)
 	}
 	for _, path := range podLockFiles {
+		if ctx.Err() != nil {
+			return
+		}
 		collectPodfileLockEvidence(repoPath, path, index, warnings)
 	}
 	for _, path := range carthageLockFiles {
+		if ctx.Err() != nil {
+			return
+		}
 		collectCarthageResolvedEvidence(repoPath, path, index, warnings)
 	}
 }
@@ -2128,7 +2115,7 @@ type swiftResolvedDoc struct {
 }
 
 func collectSwiftPackageResolvedEvidence(repoPath, path string, index identityIndex, warnings *identityWarningCollector) {
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityLockBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return
@@ -2153,7 +2140,7 @@ type podLockDoc struct {
 }
 
 func collectPodfileLockEvidence(repoPath, path string, index identityIndex, warnings *identityWarningCollector) {
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityLockBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return
@@ -2170,7 +2157,7 @@ func collectPodfileLockEvidence(repoPath, path string, index identityIndex, warn
 }
 
 func collectCarthageResolvedEvidence(repoPath, path string, index identityIndex, warnings *identityWarningCollector) {
-	data, err := safeio.ReadFileUnder(repoPath, path)
+	data, err := safeio.ReadRegularFileUnderLimit(repoPath, path, maxIdentityLockBytes)
 	if err != nil {
 		warnings.addFailure("read", path, identityReadFailed, err)
 		return
@@ -2284,7 +2271,7 @@ func (c *identityWarningCollector) addSectionParseFailure(path, section string) 
 }
 
 func (c *identityWarningCollector) list() []string {
-	return sortedUnique(c.warnings)
+	return uniqueSorted(c.warnings)
 }
 
 func (c *identityWarningCollector) append(warning string) {
@@ -2338,21 +2325,6 @@ func identityParseLabel(path string) string {
 	default:
 		return "invalid manifest"
 	}
-}
-
-func sortedUnique(values []string) []string {
-	if len(values) == 0 {
-		return nil
-	}
-	items := append([]string{}, values...)
-	sort.Strings(items)
-	unique := items[:1]
-	for i := 1; i < len(items); i++ {
-		if items[i] != items[i-1] {
-			unique = append(unique, items[i])
-		}
-	}
-	return unique
 }
 
 func firstNonBlankString(values ...string) string {

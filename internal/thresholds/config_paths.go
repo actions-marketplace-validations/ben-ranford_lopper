@@ -4,11 +4,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"github.com/ben-ranford/lopper/internal/safeio"
 )
 
 func resolveConfigPath(repoPath, explicitPath string) (string, bool, error) {
 	if explicitPath != "" {
+		if _, remote := parseRemoteURL(explicitPath); remote {
+			return "", false, fmt.Errorf("remote policy locations are disabled: %s", explicitPath)
+		}
 		candidate := explicitPath
 		if !filepath.IsAbs(candidate) {
 			candidate = filepath.Join(repoPath, candidate)
@@ -36,9 +40,6 @@ func resolveConfigPath(repoPath, explicitPath string) (string, bool, error) {
 }
 
 func isPathUnderRoot(rootPath, targetPath string) bool {
-	relative, err := filepath.Rel(rootPath, targetPath)
-	if err != nil {
-		return false
-	}
-	return relative != ".." && !strings.HasPrefix(relative, ".."+string(os.PathSeparator))
+	within, err := safeio.LexicallyWithinRoot(rootPath, targetPath)
+	return err == nil && within
 }

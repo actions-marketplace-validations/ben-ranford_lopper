@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/ben-ranford/lopper/internal/lang/shared"
 	"github.com/ben-ranford/lopper/internal/safeio"
 	"golang.org/x/mod/modfile"
 )
@@ -229,7 +230,7 @@ func (m *nestedModuleMetadata) addReplacements(moduleReplacements map[string]str
 }
 
 func (m *nestedModuleMetadata) result() ([]string, []string, map[string]string, map[string]struct{}, map[string]struct{}, error) {
-	return uniqueStrings(m.modules), uniqueStrings(m.dependencies), m.replacements, m.oversizedDirs, m.trustedDirs, nil
+	return shared.UniqueTrimmedStrings(m.modules), shared.UniqueTrimmedStrings(m.dependencies), m.replacements, m.oversizedDirs, m.trustedDirs, nil
 }
 
 func normalizedDirSet(dirs map[string]struct{}) map[string]struct{} {
@@ -243,7 +244,7 @@ func normalizedDirSet(dirs map[string]struct{}) map[string]struct{} {
 	return normalized
 }
 
-func unionDirSet(primary map[string]struct{}, extra map[string]struct{}) map[string]struct{} {
+func unionDirSet(primary, extra map[string]struct{}) map[string]struct{} {
 	if len(primary) == 0 && len(extra) == 0 {
 		return nil
 	}
@@ -483,7 +484,7 @@ func loadGoWorkLocalModules(repoPath string) ([]string, error) {
 		}
 		modulePaths = append(modulePaths, modulePath)
 	}
-	return uniqueStrings(modulePaths), nil
+	return shared.UniqueTrimmedStrings(modulePaths), nil
 }
 
 func readGoWorkUseEntries(repoPath string) ([]string, error) {
@@ -495,7 +496,7 @@ func readGoWorkUseEntries(repoPath string) ([]string, error) {
 	if !exists {
 		return nil, nil
 	}
-	content, err := safeio.ReadFileUnder(repoPath, workPath)
+	content, err := safeio.ReadRegularFileUnderLimit(repoPath, workPath, maxGoModBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -521,7 +522,7 @@ func parseGoWorkUseEntries(content []byte) []string {
 			entries = append(entries, normalizeGoWorkPath(strings.TrimPrefix(line, "use ")))
 		}
 	}
-	return uniqueStrings(entries)
+	return shared.UniqueTrimmedStrings(entries)
 }
 
 func normalizeGoWorkPath(value string) string {
@@ -556,7 +557,7 @@ func loadVendoredModuleMetadata(repoPath string) (vendoredModuleMetadata, error)
 	if !exists {
 		return metadata, nil
 	}
-	content, err := safeio.ReadFileUnder(repoPath, vendorModulesPath)
+	content, err := safeio.ReadFileUnderLimit(repoPath, vendorModulesPath, maxVendoredModuleMetadataBytes)
 	if err != nil {
 		return metadata, err
 	}
@@ -758,39 +759,11 @@ func resolveRepoBoundedPath(repoPath, value string) (string, bool) {
 	}
 	resolved = filepath.Clean(resolved)
 
-	repoAbs, err := filepath.Abs(repoPath)
-	if err != nil {
-		return "", false
-	}
 	resolvedAbs, err := filepath.Abs(resolved)
-	if err != nil {
-		return "", false
-	}
-	relativeToRepo, err := filepath.Rel(repoAbs, resolvedAbs)
-	if err != nil {
-		return "", false
-	}
-	if relativeToRepo == ".." || strings.HasPrefix(relativeToRepo, ".."+string(filepath.Separator)) {
+	if err != nil || !shared.IsPathWithin(repoPath, resolvedAbs) {
 		return "", false
 	}
 	return resolvedAbs, true
-}
-
-func uniqueStrings(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	result := make([]string, 0, len(values))
-	for _, value := range values {
-		normalized := strings.TrimSpace(value)
-		if normalized == "" {
-			continue
-		}
-		if _, ok := seen[normalized]; ok {
-			continue
-		}
-		seen[normalized] = struct{}{}
-		result = append(result, normalized)
-	}
-	return result
 }
 
 func stripInlineComment(line string) string {

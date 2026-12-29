@@ -16,6 +16,8 @@ type Analyser interface {
 type Service struct {
 	Registry *language.Registry
 	InitErr  error
+
+	observeCacheInputRead func(string, int64)
 }
 
 func (s *Service) Analyse(ctx context.Context, req Request) (report.Report, error) {
@@ -28,7 +30,7 @@ func (s *Service) Analyse(ctx context.Context, req Request) (report.Report, erro
 	if err := pipeline.execute(ctx); err != nil {
 		return report.Report{}, err
 	}
-	return pipeline.finalReport()
+	return pipeline.finalReportWithContext(ctx)
 }
 
 func (s *Service) prepareAnalysis(req Request) (string, error) {

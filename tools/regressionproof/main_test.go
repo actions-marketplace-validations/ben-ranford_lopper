@@ -4,16 +4,20 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ben-ranford/lopper/internal/gitexec"
 	"github.com/ben-ranford/lopper/internal/prmetadata"
+	"github.com/ben-ranford/lopper/internal/testutil"
 )
 
 func TestRunRejectsInvalidRegressionProofs(t *testing.T) {
@@ -158,9 +162,16 @@ func TestRegressionProof(t *testing.T) {
 		},
 	})
 
-	code, stderr := runRegressionProof(t, repo, regressionProofInvocation{title: "fix(buggy): add proof gate", body: regressionProofBody()})
+	var output bytes.Buffer
+	invocation := regressionProofInvocation{title: "fix(buggy): add proof gate", body: regressionProofBody(), stdout: &output}
+	code, stderr := runRegressionProof(t, repo, invocation)
 	if code != 0 {
 		t.Fatalf("run exited with %d, want 0 (stderr: %s)", code, stderr)
+	}
+	for _, want := range []string{"Expected base failure: ./buggy::TestRegressionProof", "Fixed() = false, want true", "Regression proof verified:"} {
+		if !strings.Contains(output.String(), want) {
+			t.Fatalf("proof output missing %q: %s", want, &output)
+		}
 	}
 }
 
@@ -225,6 +236,23 @@ func TestCommandErrorFormattingAndUnwrap(t *testing.T) {
 	errWithoutOutput := &commandError{name: "go", args: []string{"test"}, err: errors.New("exit")}
 	if got := errWithoutOutput.Error(); strings.Contains(got, "boom") {
 		t.Fatalf("Error() = %q, want no stale output", got)
+	}
+}
+
+func TestExecRunnerSuccessfulCommandIgnoresStderrDiagnostics(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX shell")
+	}
+
+	script := filepath.Join(t.TempDir(), "go-list-fixture.sh")
+	testutil.MustInstallFile(t, script, "#!/bin/sh\nprintf 'github.com/example/pkg\\n'\nprintf 'go: downloading example/module v1.0.0\\n' >&2\n", 0o700)
+	output, err := (&execRunner{}).Run(context.Background(), "sh", []string{script}, "", nil)
+	if err != nil {
+		t.Fatalf("successful command: %v", err)
+	}
+	if got, want := string(output), "github.com/example/pkg\n"; got != want {
+		t.Fatalf("successful command output = %q, want stdout only %q", got, want)
 	}
 }
 
@@ -517,12 +545,12 @@ func TestChangedFilesAndRunGitErrorPaths(t *testing.T) {
 		if name != gitPath {
 			t.Fatalf("name = %q, want git path %q", name, gitPath)
 		}
-		if len(env) == 0 || dir != "." {
+		if len(env) == 0 || !filepath.IsAbs(dir) {
 			t.Fatalf("unexpected runGit call: dir=%q env=%d", dir, len(env))
 		}
 		return []byte("pkg/a_test.go\npkg/testdata/case.txt\n\n"), nil
 	}
-	files, err := r.changedFiles(context.Background(), ".", "base")
+	files, err := r.changedFiles(context.Background(), ".", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	if err != nil {
 		t.Fatalf("changedFiles returned error: %v", err)
 	}
@@ -533,14 +561,14 @@ func TestChangedFilesAndRunGitErrorPaths(t *testing.T) {
 	r.execCommand = func(context.Context, string, []string, string, []string) ([]byte, error) {
 		return nil, errors.New("diff failed")
 	}
-	if _, err := r.changedFiles(context.Background(), ".", "base"); err == nil {
+	if _, err := r.changedFiles(context.Background(), ".", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err == nil {
 		t.Fatal("changedFiles succeeded when git diff failed")
 	}
 
 	r.execCommand = func(context.Context, string, []string, string, []string) ([]byte, error) {
 		return []byte("\n \n"), nil
 	}
-	files, err = r.changedFiles(context.Background(), ".", "base")
+	files, err = r.changedFiles(context.Background(), ".", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	if err != nil {
 		t.Fatalf("changedFiles returned error for empty diff: %v", err)
 	}
@@ -589,7 +617,7 @@ func TestCreateBaseWorktreeFailureAndCleanup(t *testing.T) {
 	r := &runner{stderr: &bytes.Buffer{}, execCommand: func(context.Context, string, []string, string, []string) ([]byte, error) {
 		return nil, nil
 	}}
-	if _, _, err := r.createBaseWorktree(context.Background(), ".", "base"); err == nil {
+	if _, _, err := r.createBaseWorktree(context.Background(), ".", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err == nil {
 		t.Fatal("createBaseWorktree succeeded despite tempdir failure")
 	}
 
@@ -613,7 +641,7 @@ func TestCreateBaseWorktreeFailureAndCleanup(t *testing.T) {
 		}
 		return nil, nil
 	}}
-	if _, _, err := r.createBaseWorktree(context.Background(), ".", "base"); err == nil {
+	if _, _, err := r.createBaseWorktree(context.Background(), ".", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err == nil {
 		t.Fatal("createBaseWorktree succeeded on add failure")
 	}
 	if len(removed) != 1 {
@@ -624,7 +652,7 @@ func TestCreateBaseWorktreeFailureAndCleanup(t *testing.T) {
 		removed = append(removed, path)
 		return errors.New("cleanup add failed")
 	}
-	if _, _, err := r.createBaseWorktree(context.Background(), ".", "base"); err == nil {
+	if _, _, err := r.createBaseWorktree(context.Background(), ".", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err == nil {
 		t.Fatal("createBaseWorktree succeeded on add failure with cleanup error")
 	}
 
@@ -635,7 +663,7 @@ func TestCreateBaseWorktreeFailureAndCleanup(t *testing.T) {
 	r.execCommand = func(_ context.Context, _ string, _ []string, _ string, _ []string) ([]byte, error) {
 		return nil, nil
 	}
-	worktreePath, cleanup, err := r.createBaseWorktree(context.Background(), ".", "base")
+	worktreePath, cleanup, err := r.createBaseWorktree(context.Background(), ".", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	if err != nil {
 		t.Fatalf("createBaseWorktree returned error: %v", err)
 	}
@@ -653,7 +681,7 @@ func TestCreateBaseWorktreeFailureAndCleanup(t *testing.T) {
 		}
 		return nil, nil
 	}
-	_, cleanup, err = r.createBaseWorktree(context.Background(), ".", "base")
+	_, cleanup, err = r.createBaseWorktree(context.Background(), ".", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	if err != nil {
 		t.Fatalf("createBaseWorktree returned error: %v", err)
 	}
@@ -715,7 +743,7 @@ func testExpectHelpers(t *testing.T) {
 	r := &runner{stderr: &bytes.Buffer{}, execCommand: func(context.Context, string, []string, string, []string) ([]byte, error) {
 		return nil, errors.New("boom")
 	}}
-	if err := r.expectFailure(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}); err == nil {
+	if err := r.expectFailure(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}, io.Discard); err == nil {
 		t.Fatal("expectFailure succeeded for non-exit error")
 	}
 	if err := r.expectPass(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}); err == nil {
@@ -725,14 +753,14 @@ func testExpectHelpers(t *testing.T) {
 	r.execCommand = func(context.Context, string, []string, string, []string) ([]byte, error) {
 		return []byte("{\"Action\":\"fail\",\"Package\":\"example.com/pkg\",\"Test\":\"TestThing\"}\n"), &exec.ExitError{}
 	}
-	if err := r.expectFailure(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}); err != nil {
+	if err := r.expectFailure(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}, io.Discard); err != nil {
 		t.Fatalf("expectFailure returned error for exit failure: %v", err)
 	}
 
 	r.execCommand = func(context.Context, string, []string, string, []string) ([]byte, error) {
 		return []byte("{\"Action\":\"skip\",\"Package\":\"example.com/pkg\",\"Test\":\"TestThing\"}\n"), nil
 	}
-	if err := r.expectFailure(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}); err == nil || !strings.Contains(err.Error(), "must fail instead of skip") {
+	if err := r.expectFailure(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}, io.Discard); err == nil || !strings.Contains(err.Error(), "must fail instead of skip") {
 		t.Fatalf("expectFailure error = %v, want skipped-test rejection", err)
 	}
 	if err := r.expectPass(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}); err == nil || !strings.Contains(err.Error(), "must pass instead of skip") {
@@ -742,7 +770,7 @@ func testExpectHelpers(t *testing.T) {
 	r.execCommand = func(context.Context, string, []string, string, []string) ([]byte, error) {
 		return []byte("{\"Action\":\"run\",\"Package\":\"example.com/pkg\",\"Test\":\"TestThing\"}\n"), nil
 	}
-	if err := r.expectFailure(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}); err == nil || !strings.Contains(err.Error(), "did not report an outcome") {
+	if err := r.expectFailure(context.Background(), ".", expectedPackage, prmetadata.RegressionDeclaration{PackagePath: "./pkg", TestName: "TestThing"}, io.Discard); err == nil || !strings.Contains(err.Error(), "did not report an outcome") {
 		t.Fatalf("expectFailure error = %v, want unrecognized outcome rejection", err)
 	}
 }
@@ -931,8 +959,8 @@ func testProveSetupErrors(t *testing.T) {
 		joined := strings.Join(args, " ")
 		switch {
 		case strings.Contains(joined, "merge-base"):
-			return []byte("deadbeef\n"), nil
-		case strings.Contains(joined, "diff"):
+			return []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"), nil
+		case slices.Contains(args, "diff"):
 			return nil, errors.New("diff failed")
 		default:
 			return nil, nil
@@ -946,8 +974,8 @@ func testProveSetupErrors(t *testing.T) {
 		joined := strings.Join(args, " ")
 		switch {
 		case strings.Contains(joined, "merge-base"):
-			return []byte("deadbeef\n"), nil
-		case strings.Contains(joined, "diff"):
+			return []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"), nil
+		case slices.Contains(args, "diff"):
 			return []byte("pkg/case_test.go\n"), nil
 		case strings.Contains(joined, "worktree add"):
 			return nil, errors.New("add failed")
@@ -979,8 +1007,8 @@ func testProveExecutionErrors(t *testing.T) {
 		joined := strings.Join(args, " ")
 		switch {
 		case strings.Contains(joined, "merge-base"):
-			return []byte("deadbeef\n"), nil
-		case strings.Contains(joined, "diff"):
+			return []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"), nil
+		case slices.Contains(args, "diff"):
 			return []byte("pkg/case_test.go\n"), nil
 		case strings.Contains(joined, "worktree add"):
 			return nil, nil
@@ -1003,8 +1031,8 @@ func testProveExecutionErrors(t *testing.T) {
 		joined := strings.Join(args, " ")
 		switch {
 		case strings.Contains(joined, "merge-base"):
-			return []byte("deadbeef\n"), nil
-		case strings.Contains(joined, "diff"):
+			return []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"), nil
+		case slices.Contains(args, "diff"):
 			return []byte("pkg/case_test.go\n"), nil
 		case strings.Contains(joined, "worktree add"), strings.Contains(joined, "worktree remove"):
 			return nil, nil
@@ -1021,8 +1049,8 @@ func testProveExecutionErrors(t *testing.T) {
 		joined := strings.Join(args, " ")
 		switch {
 		case strings.Contains(joined, "merge-base"):
-			return []byte("deadbeef\n"), nil
-		case strings.Contains(joined, "diff"):
+			return []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"), nil
+		case slices.Contains(args, "diff"):
 			return []byte("pkg/case_test.go\n"), nil
 		case strings.Contains(joined, "worktree add"), strings.Contains(joined, "worktree remove"):
 			return nil, nil
@@ -1112,7 +1140,7 @@ func TestRegressionProof(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			listFailure := errors.New("list failed")
 			r := &runner{stderr: &bytes.Buffer{}, execCommand: func(ctx context.Context, name string, args []string, dir string, env []string) ([]byte, error) {
-				isGoList := name == "go" && len(args) > 0 && args[0] == "list"
+				isGoList := (filepath.Base(name) == "go" || filepath.Base(name) == "go.exe") && len(args) > 0 && args[0] == "list"
 				isHead := dir == repo.path
 				if isGoList && isHead == tt.failOnHead {
 					return nil, listFailure
@@ -1230,10 +1258,11 @@ func TestRegressionProof(t *testing.T) {
 		},
 	})
 
-	r := &runner{stderr: &bytes.Buffer{}, execCommand: (&execRunner{}).Run}
 	declaration := prmetadata.RegressionDeclaration{PackagePath: "./buggy", TestName: "TestRegressionProof"}
-	if err := r.prove(context.Background(), repo.path, repo.baseSHA, []prmetadata.RegressionDeclaration{declaration}, &errWriter{}); err == nil {
-		t.Fatal("prove succeeded despite status write failure")
+	for _, prefix := range []string{"Expected base failure:", "base-test-output:", "Regression proof verified:"} {
+		t.Run(prefix, func(t *testing.T) {
+			assertProofOutputFailure(t, repo, declaration, prefix)
+		})
 	}
 }
 
@@ -1269,8 +1298,9 @@ func TestMain(t *testing.T) {
 }
 
 type regressionProofInvocation struct {
-	title string
-	body  string
+	title  string
+	body   string
+	stdout io.Writer
 }
 
 func runRegressionProof(t *testing.T, repo regressionProofRepo, invocation regressionProofInvocation) (int, string) {
@@ -1281,13 +1311,16 @@ func runRegressionProof(t *testing.T, repo regressionProofRepo, invocation regre
 		t.Fatalf("write body file: %v", err)
 	}
 
-	var stdout bytes.Buffer
+	stdout := invocation.stdout
+	if stdout == nil {
+		stdout = io.Discard
+	}
 	var stderr bytes.Buffer
 	env := map[string]string{
 		"PR_TITLE":    invocation.title,
 		"PR_BASE_SHA": repo.baseSHA,
 	}
-	code := run([]string{"--repo", repo.path, "--body-file", bodyFile}, regressionProofEnv(env), &stdout, &stderr)
+	code := run([]string{"--repo", repo.path, "--body-file", bodyFile}, regressionProofEnv(env), stdout, &stderr)
 	return code, stderr.String()
 }
 
@@ -1320,18 +1353,18 @@ func newRegressionProofRepo(t *testing.T, scenario regressionProofScenario) regr
 	t.Helper()
 
 	repoPath := t.TempDir()
-	runRepoCommand(t, repoPath, "git", "init")
-	runRepoCommand(t, repoPath, "git", "config", "user.name", "Test User")
-	runRepoCommand(t, repoPath, "git", "config", "user.email", "test@example.com")
+	testutil.RunGit(t, repoPath, "init")
+	testutil.RunGit(t, repoPath, "config", "user.name", "Test User")
+	testutil.RunGit(t, repoPath, "config", "user.email", "test@example.com")
 
 	writeFiles(t, repoPath, scenario.baseFiles)
-	runRepoCommand(t, repoPath, "git", "add", ".")
-	runRepoCommand(t, repoPath, "git", "commit", "-m", "base")
-	baseSHA := strings.TrimSpace(runRepoCommand(t, repoPath, "git", "rev-parse", "HEAD"))
+	testutil.RunGit(t, repoPath, "add", ".")
+	testutil.RunGit(t, repoPath, "commit", "-m", "base")
+	baseSHA := testutil.GitOutput(t, repoPath, "rev-parse", "HEAD")
 
 	writeFiles(t, repoPath, scenario.headFiles)
-	runRepoCommand(t, repoPath, "git", "add", ".")
-	runRepoCommand(t, repoPath, "git", "commit", "-m", "head")
+	testutil.RunGit(t, repoPath, "add", ".")
+	testutil.RunGit(t, repoPath, "commit", "-m", "head")
 
 	return regressionProofRepo{path: repoPath, baseSHA: baseSHA}
 }
@@ -1341,40 +1374,7 @@ func writeFiles(t *testing.T, repoPath string, files map[string]string) {
 
 	for rel, content := range files {
 		path := filepath.Join(repoPath, rel)
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatalf("mkdir %s: %v", rel, err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatalf("write %s: %v", rel, err)
-		}
-	}
-}
-
-func runRepoCommand(t *testing.T, dir string, name string, args ...string) string {
-	t.Helper()
-
-	switch name {
-	case "git":
-		gitPath, err := gitexec.ResolveBinaryPath()
-		if err != nil {
-			t.Fatalf("resolve git: %v", err)
-		}
-		commandArgs := append([]string{"-C", dir}, args...)
-		command := exec.Command(gitPath, commandArgs...)
-		command.Env = gitexec.SanitizedEnv()
-		output, err := command.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s %s failed: %v\n%s", name, strings.Join(args, " "), err, output)
-		}
-		return string(output)
-	default:
-		command := exec.Command(name, args...)
-		command.Dir = dir
-		output, err := command.CombinedOutput()
-		if err != nil {
-			t.Fatalf("%s %s failed: %v\n%s", name, strings.Join(args, " "), err, output)
-		}
-		return string(output)
+		testutil.MustWriteFileWithModes(t, path, content, 0o644, 0o755)
 	}
 }
 

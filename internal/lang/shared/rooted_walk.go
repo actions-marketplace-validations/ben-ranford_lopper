@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -31,6 +30,18 @@ type RootedWalkBudget struct {
 	MaxFiles            int
 	MaxWorkItems        int
 	CountCandidate      func(path string, entry fs.DirEntry) bool
+	// Usage shares the limits across sequential walks when supplied.
+	Usage *RootedWalkUsage
+	// OnSkippedDescendantDirectoryError optionally records a pure permission
+	// error while opening or listing a descendant directory. Root,
+	// budget, cancellation, identity, and cleanup errors remain fatal.
+	OnSkippedDescendantDirectoryError func(path string, err error)
+}
+
+// RootedWalkUsage records the work already consumed by a discovery pass.
+// Use one instance for walks that share the same budget and run in sequence.
+type RootedWalkUsage struct {
+	state rootedWalkBudgetState
 }
 
 // RootedWalkFile identifies a non-directory entry and its pinned parent.
@@ -78,6 +89,14 @@ func walkRepoFilesWithinRootPinnedWithPathSkip(ctx context.Context, repoPath str
 		budget:   budget,
 		skipDir:  skipDir,
 		visit:    visit,
+	}
+	if budget.Usage != nil {
+		walker.state = budget.Usage.state
+		defer func() {
+			// A failed walk may still have read entries it never visited.
+			walker.consumeQueuedTraversalEntries(walker.state.traversalEntriesQueued)
+			budget.Usage.state = walker.state
+		}()
 	}
 	err = walker.walk(ctx, root, ".", walker.repoPath, fs.FileInfoToDirEntry(info))
 	if err != nil {
@@ -132,6 +151,9 @@ func (w *rootedRepoWalker) walkDirectory(ctx context.Context, parentRoot safeio.
 	}
 	currentRoot, err := openPinnedChildRoot(parentRoot, entry.Name(), relPath)
 	if err != nil {
+		if w.skipDescendantDirectoryError(relPath, path, err) {
+			return walkContextErr(ctx)
+		}
 		return err
 	}
 	defer func() {
@@ -141,7 +163,7 @@ func (w *rootedRepoWalker) walkDirectory(ctx context.Context, parentRoot safeio.
 }
 
 func (w *rootedRepoWalker) walkDirectoryChildren(ctx context.Context, root safeio.Root, relPath, path string) error {
-	entries, err := w.readDir(ctx, root, path)
+	entries, err := w.readDir(ctx, root, relPath, path)
 	if err != nil {
 		return err
 	}
@@ -175,12 +197,15 @@ func (w *rootedRepoWalker) walkFile(parentRoot safeio.Root, path string, entry f
 	})
 }
 
-func (w *rootedRepoWalker) readDir(ctx context.Context, root safeio.Root, path string) (entries []fs.DirEntry, err error) {
+func (w *rootedRepoWalker) readDir(ctx context.Context, root safeio.Root, relPath, path string) (entries []fs.DirEntry, err error) {
 	if err := walkContextErr(ctx); err != nil {
 		return nil, err
 	}
 	file, err := safeio.OpenPinnedDirectory(root, ".")
 	if err != nil {
+		if w.skipDescendantDirectoryError(relPath, path, err) {
+			return nil, walkContextErr(ctx)
+		}
 		return nil, err
 	}
 	defer func() {
@@ -191,6 +216,7 @@ func (w *rootedRepoWalker) readDir(ctx context.Context, root safeio.Root, path s
 			sortRootedWalkEntries(entries)
 		}
 	}()
+	queuedBefore := w.state.traversalEntriesQueued
 
 	for {
 		if err := walkContextErr(ctx); err != nil {
@@ -202,6 +228,10 @@ func (w *rootedRepoWalker) readDir(ctx context.Context, root safeio.Root, path s
 		}
 		batch, done, readErr := w.readDirBatch(path, file, readSize)
 		if readErr != nil {
+			if w.skipDescendantDirectoryError(relPath, path, readErr) {
+				w.consumeQueuedTraversalEntries(w.state.traversalEntriesQueued - queuedBefore)
+				return nil, walkContextErr(ctx)
+			}
 			return nil, readErr
 		}
 		entries = append(entries, batch...)
@@ -209,6 +239,18 @@ func (w *rootedRepoWalker) readDir(ctx context.Context, root safeio.Root, path s
 			return entries, nil
 		}
 	}
+}
+
+func (w *rootedRepoWalker) skipDescendantDirectoryError(relPath, path string, err error) bool {
+	if relPath == "." || w.budget.OnSkippedDescendantDirectoryError == nil {
+		return false
+	}
+	var multiUnwrapper safeio.UnwrapAller
+	if errors.As(err, &multiUnwrapper) || !IsPureSentinelError(err, fs.ErrPermission) {
+		return false
+	}
+	w.budget.OnSkippedDescendantDirectoryError(path, err)
+	return true
 }
 
 func (w *rootedRepoWalker) readDirBatch(path string, file rootedReadDirFile, readSize int) ([]fs.DirEntry, bool, error) {
@@ -288,6 +330,15 @@ func (w *rootedRepoWalker) dequeueTraversalEntry() bool {
 	return true
 }
 
+func (w *rootedRepoWalker) consumeQueuedTraversalEntries(count int) {
+	if count <= 0 {
+		return
+	}
+	count = min(count, w.state.traversalEntriesQueued)
+	w.state.traversalEntriesQueued -= count
+	w.state.traversalEntriesSeen += count
+}
+
 func (w *rootedRepoWalker) countFile(path string) error {
 	w.state.filesSeen++
 	if w.budget.MaxFiles > 0 && w.state.filesSeen > w.budget.MaxFiles {
@@ -336,29 +387,7 @@ func (w *rootedRepoWalker) probeDirectoryLimit(ctx context.Context, path string,
 }
 
 func openPinnedChildRoot(root safeio.Root, name, path string) (safeio.Root, error) {
-	info, err := root.Lstat(name)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("root contains symlink: %s", path)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("root is not a directory: %s", path)
-	}
-
-	child, err := root.OpenRoot(name)
-	if err != nil {
-		return nil, err
-	}
-	openedInfo, err := child.Lstat(".")
-	if err != nil {
-		return nil, errors.Join(err, child.Close())
-	}
-	if !os.SameFile(info, openedInfo) {
-		return nil, errors.Join(fmt.Errorf("root changed while opening: %s", path), child.Close())
-	}
-	return child, nil
+	return safeio.OpenPinnedChildRoot(root, name, path, "root changed while opening")
 }
 
 func newRootedWalkTraversalLimitError(path string, limit int) error {

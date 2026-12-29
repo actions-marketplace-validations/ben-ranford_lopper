@@ -20,6 +20,8 @@ const (
 	maxManifestCount                    = 256
 	maxScanFiles                        = 4096
 	maxScannableDartFile                = 2 * 1024 * 1024
+	maxPubspecYAMLBytes                 = 1 * 1024 * 1024
+	maxPluginMetadataDepth              = 64
 	maxWarningSamples                   = 5
 )
 
@@ -89,11 +91,7 @@ type pubspecLockPackage struct {
 
 type importBinding = shared.ImportRecord
 
-type fileScan struct {
-	Path    string
-	Imports []importBinding
-	Usage   map[string]int
-}
+type fileScan = shared.ScannedFile
 
 type scanResult struct {
 	Files                   []fileScan
@@ -108,10 +106,10 @@ type scanResult struct {
 }
 
 var (
-	directivePattern                 = regexp.MustCompile(`(?s)^\s*(import|export)\s+[rR]?['"]([^'"]+)['"]([^;]*);\s*(?://.*)?$`)
-	directiveStartPattern            = regexp.MustCompile(`^\s*(import|export)\b`)
 	directiveAliasClausePattern      = regexp.MustCompile(`^(?:deferred\s+as|as)\s+[A-Za-z_][A-Za-z0-9_]*\b`)
 	directiveCombinatorClausePattern = regexp.MustCompile(`^(?:show|hide)\s+[A-Za-z_][A-Za-z0-9_]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_]*)*`)
-	aliasPattern                     = regexp.MustCompile(`\bas\s+([A-Za-z_][A-Za-z0-9_]*)`)
-	identPattern                     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	directiveConditionStart          = regexp.MustCompile(`^if\s*\(\s*[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*`)
+
+	aliasPattern = regexp.MustCompile(`\bas\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	identPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 )

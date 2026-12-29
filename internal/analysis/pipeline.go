@@ -33,6 +33,7 @@ type analysisPipeline struct {
 	reports          []report.Report
 	warnings         []string
 	analyzedRoots    []string
+	identityPolicy   identityDiscoveryPolicy
 }
 
 func (s *Service) newAnalysisPipeline(ctx context.Context, req Request) (*analysisPipeline, error) {
@@ -58,6 +59,9 @@ func (s *Service) newAnalysisPipeline(ctx context.Context, req Request) (*analys
 		return nil, err
 	}
 
+	cache := newAnalysisCache(req, repoPath, analysisRepoPath)
+	cache.observeInputRead = s.observeCacheInputRead
+	cache.deferWrites = true
 	return &analysisPipeline{
 		service:          s,
 		request:          req,
@@ -66,11 +70,18 @@ func (s *Service) newAnalysisPipeline(ctx context.Context, req Request) (*analys
 		scopeWarnings:    scopeWarnings,
 		cleanupFn:        cleanupFn,
 		candidates:       candidates,
-		cache:            newAnalysisCache(req, repoPath, analysisRepoPath),
+		cache:            cache,
+		identityPolicy:   identityDiscoveryPolicy{limit: selectedGradleIdentityLimit(candidates)},
 	}, nil
 }
 
 func (p *analysisPipeline) cleanup() {
+	if p.cache != nil {
+		p.cache.pending = nil
+	}
+	for i := range p.reports {
+		clearMavenEvidence(&p.reports[i])
+	}
 	if p.cleanupFn != nil {
 		p.cleanupFn()
 	}
@@ -92,6 +103,17 @@ func (p *analysisPipeline) execute(ctx context.Context) error {
 }
 
 func (p *analysisPipeline) finalReport() (report.Report, error) {
+	return p.finalReportWithContext(context.Background())
+}
+func (p *analysisPipeline) finalReportWithContext(ctx context.Context) (report.Report, error) {
+	defer func() {
+		if p.cache != nil {
+			p.cache.pending = nil
+		}
+		for i := range p.reports {
+			clearMavenEvidence(&p.reports[i])
+		}
+	}()
 	reportData := report.Report{
 		RepoPath: p.repoPath,
 		Warnings: p.collectWarnings(),
@@ -99,13 +121,19 @@ func (p *analysisPipeline) finalReport() (report.Report, error) {
 	}
 	if len(p.reports) == 0 {
 		reportData.Warnings = append(reportData.Warnings, "no language adapter produced results")
-		return finalizeReport(p.request, p.repoPath, p.analysisRepoPath, p.remappedAnalyzedRoots(), reportData)
+		return p.finalizeAndPublish(ctx, reportData)
 	}
 
-	merged := mergeReports(p.repoPath, p.reports)
+	maven, present, err := mergedMavenEvidence(p.analysisRepoPath, p.reports)
+	if err != nil {
+		return report.Report{}, err
+	}
+	merged := mergeReportsWithIdentityRoot(p.repoPath, p.analysisRepoPath, p.reports)
+	merged.MavenManifests = maven
+	merged.MavenManifestCatalog = present
 	merged.Warnings = append(merged.Warnings, reportData.Warnings...)
 	merged.Cache = reportData.Cache
-	return finalizeReport(p.request, p.repoPath, p.analysisRepoPath, p.remappedAnalyzedRoots(), merged)
+	return p.finalizeAndPublish(ctx, merged)
 }
 
 func (p *analysisPipeline) collectWarnings() []string {
@@ -125,10 +153,17 @@ func (p *analysisPipeline) cacheMetadata() *report.CacheMetadata {
 }
 
 func (p *analysisPipeline) remappedAnalyzedRoots() []string {
-	return remapAnalyzedRoots(p.analyzedRoots, p.analysisRepoPath, p.repoPath)
+	return remapRepositoryPaths(p.analyzedRoots, p.analysisRepoPath, p.repoPath)
 }
 
-func finalizeReport(req Request, repoPath string, identityRepoPath string, analyzedRoots []string, reportData report.Report) (report.Report, error) {
+func finalizeReportWithContext(ctx context.Context, req Request, repoPath, identityRepoPath string, analyzedRoots []string, reportData report.Report) (report.Report, error) {
+	return finalizeReportWithIdentityPolicy(ctx, req, repoPath, identityRepoPath, analyzedRoots, reportData, identityDiscoveryPolicy{})
+}
+func finalizeReportWithIdentityPolicy(ctx context.Context, req Request, repoPath, identityRepoPath string, analyzedRoots []string, reportData report.Report, identityPolicy identityDiscoveryPolicy) (result report.Report, resultErr error) {
+	defer func() { clearMavenEvidence(&reportData); clearMavenEvidence(&result) }()
+	if err := ctx.Err(); err != nil {
+		return report.Report{}, err
+	}
 	var err error
 	pythonRuntimeTraceEnabled := req.Features.Enabled(pythonRuntimeTraceFeature) ||
 		(req.PythonRuntimeTraceCaptured && req.Features.Enabled(pythonRuntimeCaptureFeature))
@@ -140,7 +175,12 @@ func finalizeReport(req Request, repoPath string, identityRepoPath string, analy
 	lowConfidenceThreshold := float64(resolveLowConfidenceWarningThreshold(req.LowConfidenceWarningPercent))
 	annotateDerivedDependencyMetrics(reportData.Dependencies)
 	if identityPreviewEnabled(req) {
-		annotateDependencyIdentities(identityRepoPath, &reportData)
+		if err := annotateDependencyIdentitiesChecked(ctx, identityRepoPath, &reportData, identityPolicy); err != nil {
+			return report.Report{}, err
+		}
+		if err := ctx.Err(); err != nil {
+			return report.Report{}, err
+		}
 	}
 	report.AnnotateReachabilityConfidence(&reportData)
 	report.AnnotateFindingConfidence(reportData.Dependencies)
@@ -149,8 +189,7 @@ func finalizeReport(req Request, repoPath string, identityRepoPath string, analy
 	report.ApplyLicensePolicy(reportData.Dependencies, req.LicenseDenyList)
 	reportData.Scope = scopeMetadata(req.ScopeMode, repoPath, analyzedRoots)
 	report.AnnotateRemovalCandidateScoresWithWeights(reportData.Dependencies, resolveRemovalCandidateWeights(req.RemovalCandidateWeights))
-	reportData.Summary = report.ComputeSummary(reportData.Dependencies)
-	reportData.LanguageBreakdown = report.ComputeLanguageBreakdown(reportData.Dependencies)
+	report.FinalizeDerivedState(&reportData)
 	reportData.SchemaVersion = report.SchemaVersion
 	return reportData, nil
 }
@@ -186,22 +225,24 @@ func normalizeScopeMode(mode string) string {
 	}
 }
 
+const ChangedPackagesFallbackWarningPrefix = "unable to resolve changed packages; falling back to package scope: "
+
 func scopedCandidateRoots(scopeMode string, roots []string, repoPath string) ([]string, []string) {
-	return scopedCandidateRootsForRequest(Request{ScopeMode: scopeMode}, roots, repoPath)
+	return scopedCandidateRootsForRequest(Request{ScopeMode: scopeMode}, roots, repoPath, repoPath)
 }
 
-func scopedCandidateRootsForRequest(req Request, roots []string, repoPath string) ([]string, []string) {
+func scopedCandidateRootsForRequest(req Request, roots []string, repoPath, workspacePath string) ([]string, []string) {
 	switch normalizeScopeMode(req.ScopeMode) {
 	case ScopeModeRepo:
 		return []string{repoPath}, nil
 	case ScopeModeChangedPackages:
 		baseRoots := candidateRoots(roots, repoPath)
 		if req.ChangedFilesExplicit {
-			return changedRoots(baseRoots, repoPath, req.ChangedFiles), nil
+			return changedRoots(baseRoots, repoPath, remapRepositoryPaths(req.ChangedFiles, workspacePath, repoPath)), nil
 		}
-		changedFiles, err := workspace.ChangedFiles(repoPath)
+		changedFiles, err := workspace.ChangedFilesInPath(workspacePath)
 		if err != nil {
-			return baseRoots, []string{"unable to resolve changed packages; falling back to package scope: " + err.Error()}
+			return baseRoots, []string{ChangedPackagesFallbackWarningPrefix + err.Error()}
 		}
 		return changedRoots(baseRoots, repoPath, changedFiles), nil
 	default:
@@ -297,6 +338,8 @@ func scopeMetadata(mode, repoPath string, roots []string) *report.ScopeMetadata 
 	}
 }
 
+// uniqueSorted returns a sorted copy with exact duplicates removed. It preserves
+// whitespace and empty strings, never mutates values, and returns nil for no input.
 func uniqueSorted(values []string) []string {
 	if len(values) == 0 {
 		return nil
@@ -324,15 +367,15 @@ func normalizeCandidateRoot(repoPath, root string) string {
 	return normalized
 }
 
-func remapAnalyzedRoots(roots []string, fromRepoPath, toRepoPath string) []string {
-	if fromRepoPath == toRepoPath || len(roots) == 0 {
-		return roots
+func remapRepositoryPaths(paths []string, fromRepoPath, toRepoPath string) []string {
+	if fromRepoPath == toRepoPath || len(paths) == 0 {
+		return paths
 	}
-	remapped := make([]string, 0, len(roots))
-	for _, root := range roots {
-		rel, err := filepath.Rel(fromRepoPath, root)
-		if err != nil || rel == "." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
-			remapped = append(remapped, root)
+	remapped := make([]string, 0, len(paths))
+	for _, pathname := range paths {
+		rel, err := filepath.Rel(fromRepoPath, pathname)
+		if err != nil || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == ".." {
+			remapped = append(remapped, pathname)
 			continue
 		}
 		remapped = append(remapped, filepath.Join(toRepoPath, rel))
@@ -340,7 +383,7 @@ func remapAnalyzedRoots(roots []string, fromRepoPath, toRepoPath string) []strin
 	return uniqueSorted(remapped)
 }
 
-func annotateRuntimeTraceIfPresent(runtimeTracePath string, languageID string, reportData report.Report, pythonRuntimeTraceEnabled bool) (report.Report, error) {
+func annotateRuntimeTraceIfPresent(runtimeTracePath, languageID string, reportData report.Report, pythonRuntimeTraceEnabled bool) (report.Report, error) {
 	if runtimeTracePath == "" {
 		return reportData, nil
 	}

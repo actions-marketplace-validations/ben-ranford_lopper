@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -1182,5 +1183,50 @@ func testOpenPinnedChildRootLookupCloseJoin(t *testing.T) {
 	child, err := openPinnedChildRoot(root, "child", "child")
 	if child != nil || !errors.Is(err, lstatErr) || !errors.Is(err, closeErr) {
 		t.Fatalf("expected joined child lookup and close errors, got child=%v err=%v", child, err)
+	}
+}
+
+func TestReadSourceFileDisplayPathAndConfinement(t *testing.T) {
+	repo := t.TempDir()
+	source := filepath.Join(repo, "source.py")
+	if err := os.WriteFile(source, []byte("import example\n"), 0o600); err != nil {
+		t.Fatalf("write source fixture: %v", err)
+	}
+	t.Chdir(repo)
+	for _, path := range []string{source, "source.py"} {
+		content, display, err := ReadSourceFile(repo, path, sourceReadTestByteLimit)
+		if err != nil || string(content) != "import example\n" || display != "source.py" {
+			t.Fatalf("read %q: content=%q display=%q err=%v", path, content, display, err)
+		}
+	}
+	cases := []struct {
+		path string
+		want error
+	}{
+		{filepath.Join(repo, "missing.py"), fs.ErrNotExist},
+		{filepath.Join(repo, "..", "escape.py"), safeio.ErrPathEscapesRoot},
+	}
+	for _, tc := range cases {
+		assertReadSourceFileFailure(t, repo, tc.path, tc.want)
+	}
+}
+
+func TestPOMDecodeByteBoundary(t *testing.T) {
+	for _, size := range []int{POMByteLimit, POMByteLimit + 1} {
+		data := []byte(strings.Repeat(" ", size-len("<project/>")) + "<project/>")
+		pom, err := DecodePOM(data)
+		if size > POMByteLimit {
+			if !errors.Is(err, safeio.ErrFileTooLarge) {
+				t.Fatalf("oversize: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := pom.IdentityPolicy()
+		if view.Properties == nil || !reflect.DeepEqual(view.Dependencies, []POMDependency(nil)) || !reflect.DeepEqual(view.ManagedDependencies, []POMDependency(nil)) {
+			t.Fatalf("empty model semantics: %#v", view)
+		}
 	}
 }

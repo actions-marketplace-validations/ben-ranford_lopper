@@ -1,30 +1,121 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [
-    "config:recommended"
-  ],
   "ignorePaths": [
     "**/test-fixtures/**"
   ],
-  "platformAutomerge": true,
+  "labels": [
+    "dependencies"
+  ],
+  "platformAutomerge": false,
   "packageRules": [
     {
-      "matchUpdateTypes": [
-        "minor",
-        "patch",
-        "pin",
-        "digest"
+      "matchPackageNames": [
+        "*"
       ],
-      "automerge": true
+      "semanticCommitType": "chore"
     },
     {
+      "matchDepTypes": [
+        "dependencies",
+        "require"
+      ],
+      "semanticCommitType": "fix"
+    },
+    {
+      "groupName": "GitHub Artifact Actions",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchPackageNames": [
+        "actions/download-artifact",
+        "actions/upload-artifact"
+      ],
       "matchUpdateTypes": [
         "major"
+      ]
+    },
+    {
+      "matchCurrentVersion": ">=4",
+      "matchDatasources": [
+        "github-tags"
+      ],
+      "matchPackageNames": [
+        "actions/attest-build-provenance"
+      ],
+      "replacementName": "actions/attest"
+    },
+    {
+      "matchDatasources": [
+        "github-tags"
+      ],
+      "matchPackageNames": [
+        "google-github-actions/release-please-action"
+      ],
+      "replacementName": "googleapis/release-please-action"
+    },
+    {
+      "matchManagers": [
+        "npm"
+      ],
+      "matchPackageNames": [
+        "@types/node"
+      ],
+      "versioning": "node"
+    },
+    {
+      "changelogUrl": "{{sourceUrl}}/compare/{{currentDigest}}..{{newDigest}}",
+      "matchDatasources": [
+        "github-digest",
+        "github-releases",
+        "github-tags"
+      ],
+      "matchUpdateTypes": [
+        "digest"
+      ]
+    },
+    {
+      "changelogUrl": "{{sourceUrl}}/compare/{{currentDigest}}..{{newDigest}}",
+      "matchDatasources": [
+        "git-refs",
+        "git-tags"
+      ],
+      "matchJsonata": [
+        "$detectPlatform(sourceUrl) = 'github'"
+      ],
+      "matchUpdateTypes": [
+        "digest"
+      ]
+    },
+    {
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch"
+      ],
+      "prBodyDefinitions": {
+        "Change": "{{#if (containsString depName 'golang.org/x/')}}[`{{{displayFrom}}}` \u2192 `{{{displayTo}}}`](https://cs.opensource.google/{{{replace '^golang\\.org' 'go' depName}}}/+/refs/tags/{{{currentValue}}}...refs/tags/{{{newValue}}}){{else}}`{{{displayFrom}}}` \u2192 `{{{displayTo}}}`{{/if}}"
+      }
+    },
+    {
+      "matchManagers": [
+        "gomod"
+      ],
+      "prBodyDefinitions": {
+        "Package": "{{#if (containsString depName 'golang.org/x/')}}[{{{depName}}}](https://pkg.go.dev/{{{depName}}}){{else}}{{{depNameLinked}}}{{/if}}"
+      }
+    },
+    {
+      "description": "Require human review for every dependency update",
+      "matchPackageNames": [
+        "*"
       ],
       "automerge": false
     },
     {
-      "description": "Keep Go module updates tidy for CI and automerge",
+      "description": "Keep Go module updates tidy for CI and review",
       "matchManagers": [
         "gomod"
       ],
@@ -43,6 +134,18 @@
       ],
       "groupName": "Go toolchain",
       "rangeStrategy": "bump"
+    },
+    {
+      "description": "Keep VSCE npm dependencies and Marketplace workflow pins aligned",
+      "matchManagers": [
+        "npm",
+        "custom.regex"
+      ],
+      "matchPackageNames": [
+        "@vscode/vsce"
+      ],
+      "groupName": "VSCE tooling",
+      "rangeStrategy": "bump"
     }
   ],
   "customManagers": [
@@ -60,6 +163,39 @@
       "datasourceTemplate": "golang-version",
       "depNameTemplate": "go",
       "versioningTemplate": "loose"
+    },
+    {
+      "customType": "regex",
+      "description": "Update VSCE version checks in the Marketplace release workflow",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/release\\.yml$/"
+      ],
+      "matchStrings": [
+        "if \\[ \"\\$\\{vsce_version\\}\" != \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\"",
+        "Marketplace tooling lockfile must pin @vscode/vsce (?<currentValue>\\d+\\.\\d+\\.\\d+)",
+        "jq -e '\\.packages\\[\"node_modules/@vscode/vsce\"\\] \\| \\.version == \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\"",
+        "jq -e '\\.version == \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\"' \"\\$\\{toolchain_dir\\}/node_modules/@vscode/vsce/package\\.json\""
+      ],
+      "datasourceTemplate": "npm",
+      "depNameTemplate": "@vscode/vsce",
+      "versioningTemplate": "npm"
+    },
+    {
+      "customType": "regex",
+      "description": "Update the independent Marketplace tooling test expectation",
+      "managerFilePatterns": [
+        "/^scripts/release_workflow_config_test\\.go$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\r?\\n)const expectedMarketplaceVSCEVersion = \"(?<currentValue>\\d+\\.\\d+\\.\\d+)\"(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "npm",
+      "depNameTemplate": "@vscode/vsce",
+      "versioningTemplate": "npm"
     }
-  ]
+  ],
+  "dependencyDashboard": true,
+  "semanticCommits": "enabled",
+  "semanticCommitScope": "deps",
+  "automerge": false
 }

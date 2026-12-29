@@ -12,13 +12,14 @@ import (
 	"github.com/ben-ranford/lopper/internal/lang/shared"
 	"github.com/ben-ranford/lopper/internal/language"
 	"github.com/ben-ranford/lopper/internal/report"
-	"github.com/ben-ranford/lopper/internal/safeio"
 	"github.com/ben-ranford/lopper/internal/workspace"
 )
 
 type Adapter struct {
 	language.AdapterLifecycle
 }
+
+const maxPythonSourceBytes = 2 * 1024 * 1024
 
 func NewAdapter() *Adapter {
 	adapter := &Adapter{}
@@ -38,18 +39,26 @@ func (a *Adapter) Analyse(ctx context.Context, req language.Request) (report.Res
 	}
 
 	excludedPaths := shared.ExcludedPathsForRepo(repoPath, req.ExcludedPaths, req.ExcludedFiles)
-	scanResult, err := scanRepoWithExcludedPaths(ctx, repoPath, excludedPaths)
+	var catalog *packagingCatalog
+	if req.Features.Enabled(report.DependencyIdentityPreviewFeature) {
+		catalog = newPackagingCatalog()
+	}
+	scanResult, err := scanRepoWithCatalog(ctx, repoPath, excludedPaths, catalog)
 	if err != nil {
 		return report.Report{}, err
 	}
 	result.Warnings = append(result.Warnings, scanResult.Warnings...)
+	if catalog != nil {
+		result.PythonManifests = catalog.snapshot()
+		result.PythonManifestCatalog = true
+	}
 
 	analysisReq := req
 	analysisReq.RepoPath = repoPath
 	dependencies, warnings := buildRequestedPythonDependencies(analysisReq, scanResult)
 	result.Dependencies = dependencies
 	result.Warnings = append(result.Warnings, warnings...)
-	result.Summary = report.ComputeSummary(result.Dependencies)
+	result.Summary = req.AdapterSummary(result.Dependencies)
 
 	return result, nil
 }
@@ -68,11 +77,7 @@ type pendingFromImport struct {
 	parenDepth  int
 }
 
-type fileScan struct {
-	Path    string
-	Imports []importBinding
-	Usage   map[string]int
-}
+type fileScan = shared.ScannedFile
 
 type scanResult struct {
 	Files                []fileScan
@@ -86,6 +91,10 @@ func scanRepo(ctx context.Context, repoPath string) (scanResult, error) {
 }
 
 func scanRepoWithExcludedPaths(ctx context.Context, repoPath string, excludedPaths map[string]struct{}) (scanResult, error) {
+	return scanRepoWithCatalog(ctx, repoPath, excludedPaths, nil)
+}
+
+func scanRepoWithCatalog(ctx context.Context, repoPath string, excludedPaths map[string]struct{}, catalog *packagingCatalog) (scanResult, error) {
 	result := scanResult{
 		DeclaredDependencies: make(map[string]struct{}),
 		ImportedDependencies: make(map[string]struct{}),
@@ -93,7 +102,7 @@ func scanRepoWithExcludedPaths(ctx context.Context, repoPath string, excludedPat
 	if repoPath == "" {
 		return result, fmt.Errorf("repo path is empty")
 	}
-	declaredDependencies, warnings, err := collectDeclaredDependencies(ctx, repoPath, excludedPaths)
+	declaredDependencies, warnings, err := collectDeclaredDependenciesWithCatalog(ctx, repoPath, excludedPaths, catalog)
 	if err != nil {
 		return result, err
 	}
@@ -118,7 +127,7 @@ func scanRepoWithExcludedPaths(ctx context.Context, repoPath string, excludedPat
 	return result, nil
 }
 
-func scanPythonRepoEntry(repoPath string, path string, entry fs.DirEntry, result *scanResult, excludedPaths map[string]struct{}) error {
+func scanPythonRepoEntry(repoPath, path string, entry fs.DirEntry, result *scanResult, excludedPaths map[string]struct{}) error {
 	if shared.IsExcludedPath(excludedPaths, path) {
 		if entry.IsDir() {
 			return filepath.SkipDir
@@ -138,7 +147,7 @@ func scanPythonRepoEntry(repoPath string, path string, entry fs.DirEntry, result
 	if err != nil {
 		return err
 	}
-	content, relativePath, err := readPythonFile(repoPath, cleanPath)
+	content, relativePath, err := shared.ReadSourceFile(repoPath, cleanPath, maxPythonSourceBytes)
 	if err != nil {
 		return err
 	}
@@ -163,18 +172,6 @@ func enforceRepoBoundary(repoPath, path string) (string, error) {
 	return "", fmt.Errorf("refusing to read path outside repo: %s", path)
 }
 
-func readPythonFile(repoPath, cleanPath string) ([]byte, string, error) {
-	content, err := safeio.ReadFileUnder(repoPath, cleanPath)
-	if err != nil {
-		return nil, "", err
-	}
-	relativePath, err := filepath.Rel(repoPath, cleanPath)
-	if err != nil {
-		relativePath = cleanPath
-	}
-	return content, relativePath, nil
-}
-
 var (
 	importLinePattern = regexp.MustCompile(`^\s*import\s+(.+)$`)
 	fromLinePattern   = regexp.MustCompile(`^\s*from\s+([A-Za-z_][A-Za-z0-9_\.]*)\s+import\s+(.+)$`)
@@ -187,7 +184,7 @@ var (
 	}
 )
 
-func parseImports(content []byte, filePath string, repoPath string) []importBinding {
+func parseImports(content []byte, filePath, repoPath string) []importBinding {
 	var pending *pendingFromImport
 	var stringMask pythonStringMask
 
@@ -539,11 +536,11 @@ func (m *pythonStringMask) finishShortFStringLine() {
 	m.resetMultilineString()
 }
 
-func (m *pythonStringMask) startMultilineString(quote string, line string, index *int, builder *strings.Builder) {
+func (m *pythonStringMask) startMultilineString(quote, line string, index *int, builder *strings.Builder) {
 	m.startFStringAwareString(quote+quote+quote, line, index, builder)
 }
 
-func (m *pythonStringMask) startFStringAwareString(delimiter string, line string, index *int, builder *strings.Builder) {
+func (m *pythonStringMask) startFStringAwareString(delimiter, line string, index *int, builder *strings.Builder) {
 	m.multilineQuote = delimiter
 	m.multilineFString = hasPythonFStringPrefix(line, *index)
 	m.multilineReplacementFields = nil
@@ -658,7 +655,7 @@ func isPythonIdentifierByte(b byte) bool {
 	return b == '_' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
-func continuePendingFromImport(pending **pendingFromImport, trimmed string, lineNoComment string, filePath string, repoPath string, index int) ([]importBinding, bool) {
+func continuePendingFromImport(pending **pendingFromImport, trimmed, lineNoComment, filePath, repoPath string, index int) ([]importBinding, bool) {
 	if *pending == nil {
 		return nil, false
 	}
@@ -673,7 +670,7 @@ func continuePendingFromImport(pending **pendingFromImport, trimmed string, line
 	return records, true
 }
 
-func appendPendingFromImportLine(pending *pendingFromImport, symbols string, line string, index int) {
+func appendPendingFromImportLine(pending *pendingFromImport, symbols, line string, index int) {
 	pending.symbolLines = append(pending.symbolLines, fromImportSymbolLine{
 		symbols: symbols,
 		line:    line,
@@ -682,7 +679,7 @@ func appendPendingFromImportLine(pending *pendingFromImport, symbols string, lin
 	pending.parenDepth += fromImportParenthesisDelta(symbols)
 }
 
-func parseImportRecord(trimmed string, lineNoComment string, filePath string, repoPath string, index int, pending **pendingFromImport) []importBinding {
+func parseImportRecord(trimmed, lineNoComment, filePath, repoPath string, index int, pending **pendingFromImport) []importBinding {
 	if trimmed == "" {
 		return nil
 	}
@@ -692,7 +689,7 @@ func parseImportRecord(trimmed string, lineNoComment string, filePath string, re
 	return parseFromImportRecord(lineNoComment, filePath, repoPath, index, pending)
 }
 
-func parseFromImportRecord(lineNoComment string, filePath string, repoPath string, index int, pending **pendingFromImport) []importBinding {
+func parseFromImportRecord(lineNoComment, filePath, repoPath string, index int, pending **pendingFromImport) []importBinding {
 	matches := fromLinePattern.FindStringSubmatch(lineNoComment)
 	if len(matches) != 3 {
 		return nil
@@ -714,7 +711,7 @@ func parseFromImportRecord(lineNoComment string, filePath string, repoPath strin
 	return parseFromImportLine(matches[1], symbols, filePath, repoPath, index, lineNoComment)
 }
 
-func parseImportLine(partsText string, filePath string, repoPath string, index int, line string) []importBinding {
+func parseImportLine(partsText, filePath, repoPath string, index int, line string) []importBinding {
 	bindings := make([]importBinding, 0)
 	for _, part := range splitCSV(partsText) {
 		moduleName, local := parseImportPart(part)
@@ -739,7 +736,7 @@ func parseImportLine(partsText string, filePath string, repoPath string, index i
 	return bindings
 }
 
-func parseFromImportLine(moduleValue string, symbolsValue string, filePath string, repoPath string, index int, line string) []importBinding {
+func parseFromImportLine(moduleValue, symbolsValue, filePath, repoPath string, index int, line string) []importBinding {
 	moduleName, dependency, ok := resolveFromImportDependency(moduleValue, repoPath)
 	if !ok {
 		return nil
@@ -748,7 +745,7 @@ func parseFromImportLine(moduleValue string, symbolsValue string, filePath strin
 	return parseFromImportSymbols(moduleName, dependency, symbolsValue, filePath, index, line)
 }
 
-func parseFromImportLines(moduleValue string, symbolLines []fromImportSymbolLine, filePath string, repoPath string) []importBinding {
+func parseFromImportLines(moduleValue string, symbolLines []fromImportSymbolLine, filePath, repoPath string) []importBinding {
 	moduleName, dependency, ok := resolveFromImportDependency(moduleValue, repoPath)
 	if !ok {
 		return nil
@@ -773,7 +770,7 @@ func resolveFromImportDependency(moduleValue, repoPath string) (string, string, 
 	return moduleName, dependency, true
 }
 
-func parseFromImportSymbols(moduleName string, dependency string, symbolsValue string, filePath string, index int, line string) []importBinding {
+func parseFromImportSymbols(moduleName, dependency, symbolsValue, filePath string, index int, line string) []importBinding {
 	symbolsValue = normalizeFromImportSymbols(symbolsValue)
 
 	bindings := make([]importBinding, 0)
@@ -905,10 +902,6 @@ func shouldSkipDir(name string) bool {
 // ShouldSkipDirectory reports whether Python discovery ignores a directory.
 func ShouldSkipDirectory(name string) bool {
 	return shared.ShouldSkipDir(name, pythonSkippedDirs)
-}
-
-func pythonFileUsages(scan scanResult) []shared.FileUsage {
-	return shared.MapFileUsages(scan.Files, func(file fileScan) []shared.ImportRecord { return file.Imports }, func(file fileScan) map[string]int { return file.Usage })
 }
 
 var pythonStdlib = map[string]bool{

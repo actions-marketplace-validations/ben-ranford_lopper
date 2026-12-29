@@ -2,8 +2,6 @@ package js
 
 import (
 	"context"
-	"errors"
-	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,7 +10,6 @@ import (
 	"github.com/ben-ranford/lopper/internal/language"
 	"github.com/ben-ranford/lopper/internal/report"
 	"github.com/ben-ranford/lopper/internal/testutil"
-	"github.com/ben-ranford/lopper/internal/thresholds"
 )
 
 const pkgLodashProvenance = "pkg:lodash"
@@ -37,9 +34,9 @@ func TestJSScanFilesForDetectionMaxFiles(t *testing.T) {
 
 	detect := &language.Detection{Matched: false}
 	roots := map[string]struct{}{}
-	err := scanFilesForJSDetection(repo, detect, roots)
-	if !errors.Is(err, io.EOF) {
-		t.Fatalf("expected io.EOF when max files exceeded, got %v", err)
+	err := scanFilesForJSDetection(context.Background(), repo, detect, roots)
+	if err != nil {
+		t.Fatalf("expected file cap to stop successfully, got %v", err)
 	}
 }
 
@@ -82,7 +79,7 @@ func testJSFlattenImportUsesMergesLocationsAndProvenance(t *testing.T) {
 		Provenance: []string{pkgLodashProvenance, pkgLodashProvenance},
 	})
 
-	flattened := flattenImportUses(imports)
+	flattened := shared.SortedImportUses(imports)
 	if len(flattened) != 1 || len(flattened[0].Locations) != 3 {
 		t.Fatalf("expected merged import locations, got %#v", flattened)
 	}
@@ -147,13 +144,6 @@ func testJSDependencyResolutionGuardsRejectInvalidPaths(t *testing.T) {
 	}); got != "" {
 		t.Fatalf("expected empty resolution for importer outside repo root, got %q", got)
 	}
-
-	if !isPathWithin(filepath.Join(repo, "sub", "a.js"), repo) {
-		t.Fatalf("expected file under repo to be within root")
-	}
-	if isPathWithin(filepath.Dir(repo), repo) {
-		t.Fatalf("expected parent directory to be outside root")
-	}
 }
 
 func testJSDependencyUsageWarningsIncludeWildcardNotes(t *testing.T) {
@@ -189,17 +179,6 @@ func TestResolveSurfaceWarningsBranches(t *testing.T) {
 	joined := strings.Join(warnings, "\n")
 	if !strings.Contains(joined, "wildcard re-exports") {
 		t.Fatalf("expected wildcard warning, got %#v", warnings)
-	}
-}
-
-func TestBuildTopDependenciesNoResolvedDependencies(t *testing.T) {
-	repo := t.TempDir()
-	reports, warnings := buildTopDependencies(repo, ScanResult{}, 5, "", thresholds.Defaults().MinUsagePercentForRecommendations, report.DefaultRemovalCandidateWeights(), false)
-	if len(reports) != 0 {
-		t.Fatalf("expected nil reports when no dependencies are discovered, got %#v", reports)
-	}
-	if len(warnings) != 0 {
-		t.Fatalf("did not expect warnings from empty scan result, got %#v", warnings)
 	}
 }
 

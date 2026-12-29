@@ -5,66 +5,38 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 requested_base_ref="${SUPPRESSION_BASE:-origin/main}"
-marker_no_prefix="no"
-marker_ts_prefix="ts"
-marker_eslint_prefix="eslint"
-marker_coverage_prefix="coverage"
-# Build marker names from pieces so this gate does not match its own source.
-marker_names="(@?(${marker_no_prefix}(sec|sonar|lint|qa)|${marker_eslint_prefix}-disable(-next-line|-line)?|${marker_ts_prefix}-(ignore|expect-error)|pragma:[[:space:]]*${marker_no_prefix}[[:space:]]+cover|${marker_coverage_prefix}:[[:space:]]*ignore))"
-# Python/Ruby/YAML/shell only ever treat "#" as a comment delimiter, so "//"
-# in e.g. Python's `value = numerator // noqa` is floor division, not a
-# comment -- matching it there would reject valid code for missing
-# suppression metadata it was never meant to carry. Mirrors
-# HASH_ONLY_EXTENSIONS/SLASH_STYLE_EXTENSIONS in the trusted JS tracker; PHP
-# and any other extension not covered by either set keep recognizing every
-# prefix, since PHP alone among the covered languages supports both styles.
-marker_start_pattern_hash="#[[:space:]]*${marker_names}"
-marker_start_pattern_slash="(//|/[*]+)[[:space:]]*${marker_names}"
-marker_start_pattern_all="(//|/[*]+|#)[[:space:]]*${marker_names}"
-# Used to locate the marker's start within content that already matched one
-# of the language-specific patterns above, so the broadest pattern is safe
-# here regardless of the source language.
-marker_start_pattern="$marker_start_pattern_all"
-# A "//"/"/*" comment delimiter needs no preceding whitespace in any of the
-# covered languages -- a marker immediately following code with no space in
-# between is still a valid suppression -- so requiring it would miss such
-# lines entirely. Excluding ":" keeps a URL scheme (http://nolint...) from
-# matching; everything else is a valid preceding position. Whether the
-# comment delimiter falls inside a string literal is handled separately by
-# mask_quoted_regions below (mirroring the trusted tracker's
-# isInsideQuotedRegion), which tracks quote state rather than only the
-# single preceding character -- checking only that character misses a
-# marker preceded by ordinary text inside an otherwise-open string, such as
-# `"Use //nolint to suppress"`.
-#
-# "#" does not follow one universal rule even among hash-only languages:
-# Python and Ruby start a comment with "#" anywhere outside a string, just
-# like "//" does in slash-style languages, but YAML requires "#" to be
-# separated from the preceding scalar by whitespace (or start the line),
-# and shell only treats it as a comment when it begins a word. Mirrors
-# STRICT_HASH_BOUNDARY_EXTENSIONS/isCommentBoundary in the trusted tracker.
-marker_pattern_hash_strict="(^|[[:space:]])(${marker_start_pattern_hash})([^[:alnum:]_-]|$)"
-marker_pattern_hash_lenient="(^|[^:])(${marker_start_pattern_hash})([^[:alnum:]_-]|$)"
-marker_pattern_slash="(^|[^:])(${marker_start_pattern_slash})([^[:alnum:]_-]|$)"
-# PHP (and any other extension covered by neither set) keeps the original
-# lenient boundary for "#" too: unlike YAML/shell, PHP's "#" needs no
-# free-standing rule.
-marker_pattern_all="(^|[^:])(${marker_start_pattern_all})([^[:alnum:]_-]|$)"
 source_file_pattern="(^\\.githooks/|.*\\.(go|sh|bash|zsh|ksh|py|rb|php|js|jsx|cjs|mjs|ts|tsx|java|kt|kts|swift|rs|c|cc|cpp|cxx|h|hpp|hh|cs|ya?ml)$)"
-# Same extension classification as STRICT_HASH_BOUNDARY_EXTENSIONS/
-# SLASH_STYLE_EXTENSIONS in the trusted JS tracker. Python/Ruby are
-# hash-only for prefix-set purposes but use the lenient boundary, so they
-# fall through to marker_pattern_all's shape (not selected by either
-# pattern below); see the active_pattern selection where they route to
-# marker_pattern_hash_lenient explicitly.
-strict_hash_file_pattern="\\.(bash|ksh|sh|ya?ml|zsh)$"
-lenient_hash_file_pattern="\\.(py|rb)$"
-slash_style_file_pattern="\\.(c|cc|cjs|cpp|cs|cxx|go|h|hh|hpp|java|js|jsx|kt|kts|mjs|rs|swift|ts|tsx)$"
 diff_scope=""
 diff_mode=""
 gh_bin="${GH_BIN:-gh}"
 tracking_mode="${SUPPRESSION_TRACKING_MODE:-detect}"
 tracking_output="${SUPPRESSION_TRACKING_OUTPUT:-}"
+source_sha="${GITHUB_SHA:-}"
+tmp_matches=""
+tmp_diff=""
+tmp_bundle=""
+validation_output=""
+
+cleanup() {
+	local status=$?
+	rm -f -- "$tmp_matches" "$tmp_diff" "$tmp_bundle" "$validation_output"
+	if [[ "$status" -ne 0 && -n "$tracking_output" ]]; then
+		rm -f -- "$tracking_output"
+	fi
+	return "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if [[ -n "$tracking_output" ]]; then
+	# A failed or incomplete scan must never reuse evidence from an earlier run.
+	rm -f -- "$tracking_output"
+	if [[ "$tracking_mode" != "detect" && "$tracking_mode" != "track" ]]; then
+		echo "Unsupported SUPPRESSION_TRACKING_MODE '$tracking_mode'; expected 'detect' or 'track'." >&2
+		exit 1
+	fi
+fi
 
 create_temp_file() {
 	local temp_file=""
@@ -90,15 +62,8 @@ trim_value() {
 }
 
 extract_metadata_field() {
-	local content="$1"
+	local scope="$1"
 	local value=""
-	local scope="$content"
-	local marker_match
-
-	marker_match="$(printf '%s' "$content" | grep -oE "${marker_start_pattern}.*" | head -n1 || true)"
-	if [[ -n "$marker_match" ]]; then
-		scope="$marker_match"
-	fi
 
 	if [[ "$scope" =~ (^|[[:space:];,])($2)[[:space:]]*[:=][[:space:]]*([^;]+) ]]; then
 		value="$(trim_value "${BASH_REMATCH[3]}")"
@@ -127,7 +92,6 @@ fingerprint_for_occurrence() {
 
 read_full_file_content() {
 	local file="$1"
-	local head_parent
 
 	# The complete file at its current (target-side) state, not just the
 	# lines visible in this diff: the trusted tracker (which sees GitHub's
@@ -151,8 +115,8 @@ read_full_file_content() {
 	# "this change's own head" -- treating it the same way would read the
 	# wrong tree, or fail outright for a topic-only file that doesn't
 	# exist on that other side.
-	if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" ]] && head_parent="$(git rev-parse --verify -q HEAD^2 2>/dev/null)"; then
-		git show "${head_parent}:${file}" 2>/dev/null
+	if [[ "$diff_mode" == "branch" ]]; then
+		git show "${diff_target}:${file}" 2>/dev/null
 	elif [[ "$diff_mode" == "staged" ]]; then
 		# When the diff being checked is `git diff --cached`, the file being
 		# scanned is the index's content, not the working tree's. If the
@@ -195,7 +159,7 @@ source_url_for_match() {
 	local line="$2"
 	local repo="${SUPPRESSION_GITHUB_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
 	local server="${GITHUB_SERVER_URL:-https://github.com}"
-	local sha="${GITHUB_SHA:-}"
+	local sha="$source_sha"
 
 	if [[ -n "$repo" && -n "$sha" ]]; then
 		printf '%s/%s/blob/%s/%s#L%s\n' "$server" "$repo" "$sha" "$file" "$line"
@@ -235,15 +199,28 @@ write_tracking_body() {
 gh_issue_list() {
 	local repo="$1"
 	local fingerprint="$2"
+	local creator="github-actions[bot]"
+	if [[ "${CI:-}" != "true" && "${GITHUB_ACTIONS:-}" != "true" ]]; then
+		local host
+		if [[ -n "$repo" ]]; then
+			host="$("$gh_bin" repo view "$repo" --json url --jq '.url | split("/")[2]')" || return 1
+		else
+			host="$("$gh_bin" repo view --json url --jq '.url | split("/")[2]')" || return 1
+		fi
+		[[ -n "$host" ]] || return 1
+		creator="$("$gh_bin" api user --hostname "$host" --jq .login)" || return 1
+		# Only use the authenticated account, never caller-supplied issue authors.
+		[[ "$creator" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || return 1
+	fi
 	# Fingerprints are SHA-256 hex digests, so this marker is safe to inline into the jq string literal below.
 	local marker="<!-- lopper-inline-suppression:${fingerprint} -->"
-	local jq_filter="[.[] | select(.author.login == \"github-actions[bot]\" and (.body // \"\" | contains(\"${marker}\")))][0].number"
+	local jq_filter="[.[] | select(.author.login == \"${creator}\" and (.body // \"\" | contains(\"${marker}\")))][0].number"
 
 	if [[ -n "$repo" ]]; then
-		"$gh_bin" issue list --repo "$repo" --state open --search "lopper-inline-suppression:${fingerprint} author:github-actions[bot]" --json number,author,body --jq "$jq_filter"
+		"$gh_bin" issue list --repo "$repo" --state open --search "lopper-inline-suppression:${fingerprint} author:${creator}" --json number,author,body --jq "$jq_filter"
 		return
 	fi
-	"$gh_bin" issue list --state open --search "lopper-inline-suppression:${fingerprint} author:github-actions[bot]" --json number,author,body --jq "$jq_filter"
+	"$gh_bin" issue list --state open --search "lopper-inline-suppression:${fingerprint} author:${creator}" --json number,author,body --jq "$jq_filter"
 }
 
 gh_issue_comment() {
@@ -275,6 +252,7 @@ ensure_tracking_issue() {
 	local line="$2"
 	local content="$3"
 	local occurrence="${4:-1}"
+	local marker_scope="$5"
 	local rationale
 	local owner
 	local removal_condition
@@ -285,9 +263,9 @@ ensure_tracking_issue() {
 	local created_issue
 	local repo="${SUPPRESSION_GITHUB_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
 
-	rationale="$(extract_metadata_field "$content" "rationale|reason")"
-	owner="$(extract_metadata_field "$content" "owner")"
-	removal_condition="$(extract_metadata_field "$content" "remove-when|removal-condition|removal")"
+	rationale="$(extract_metadata_field "$marker_scope" "rationale|reason")"
+	owner="$(extract_metadata_field "$marker_scope" "owner")"
+	removal_condition="$(extract_metadata_field "$marker_scope" "remove-when|removal-condition|removal")"
 
 	if [[ -z "$rationale" || -z "$owner" || -z "$removal_condition" ]]; then
 		echo "Missing inline suppression tracking metadata for ${file}:${line}." >&2
@@ -348,7 +326,7 @@ json_escape() {
 	printf '%s' "$value"
 }
 
-write_tracking_records() {
+write_tracking_records() (
 	local output_file="$1"
 	local records_file="$2"
 	local output_dir
@@ -357,6 +335,7 @@ write_tracking_records() {
 	local file
 	local line
 	local content
+	local marker_scope
 	local rationale
 	local owner
 	local removal_condition
@@ -366,7 +345,10 @@ write_tracking_records() {
 
 	output_dir="$(dirname "$output_file")"
 	mkdir -p "$output_dir"
-	tmp_output="$(create_temp_file)"
+	# Keep the temporary file on the destination filesystem so publication is
+	# one atomic rename, including when TMPDIR is on a different mount.
+	tmp_output="$(mktemp "$output_dir/.inline-suppressions.XXXXXX")"
+	trap 'rm -f -- "$tmp_output"' EXIT
 
 	{
 		printf '{\n'
@@ -374,10 +356,10 @@ write_tracking_records() {
 		printf '  "suppressions": [\n'
 	} >"$tmp_output"
 
-	while IFS= read -r -d '' file && IFS= read -r -d '' line && IFS= read -r -d '' content; do
-		rationale="$(extract_metadata_field "$content" "rationale|reason")"
-		owner="$(extract_metadata_field "$content" "owner")"
-		removal_condition="$(extract_metadata_field "$content" "remove-when|removal-condition|removal")"
+	while IFS= read -r -d '' file && IFS= read -r -d '' line && IFS= read -r -d '' content && IFS= read -r -d '' marker_scope; do
+		rationale="$(extract_metadata_field "$marker_scope" "rationale|reason")"
+		owner="$(extract_metadata_field "$marker_scope" "owner")"
+		removal_condition="$(extract_metadata_field "$marker_scope" "remove-when|removal-condition|removal")"
 
 		if [[ -z "$rationale" || -z "$owner" || -z "$removal_condition" ]]; then
 			rm -f "$tmp_output"
@@ -415,19 +397,20 @@ write_tracking_records() {
 		printf '}\n'
 	} >>"$tmp_output"
 
-	mv "$tmp_output" "$output_file"
-}
+	mv -- "$tmp_output" "$output_file"
+)
 
 track_records_with_gh() {
 	local records_file="$1"
 	local file
 	local line
 	local content
+	local marker_scope
 	local occurrence
 
-	while IFS= read -r -d '' file && IFS= read -r -d '' line && IFS= read -r -d '' content; do
+	while IFS= read -r -d '' file && IFS= read -r -d '' line && IFS= read -r -d '' content && IFS= read -r -d '' marker_scope; do
 		occurrence="$(occurrence_in_file "$file" "$line" "$content")"
-		if ! ensure_tracking_issue "$file" "$line" "$content" "$occurrence"; then
+		if ! ensure_tracking_issue "$file" "$line" "$content" "$occurrence" "$marker_scope"; then
 			return 1
 		fi
 	done <"$records_file"
@@ -437,7 +420,7 @@ if ! git diff --cached --quiet --exit-code -- .; then
 	diff_scope="staged changes"
 	diff_mode="staged"
 	# core.quotePath=false stops git from C-style-quoting/escaping non-ASCII
-	# path bytes in the "+++ b/<path>" header; the awk parser below only
+	# path bytes in the "+++ b/<path>" header; the diff parser below only
 	# strips a plain trailing tab, so a quoted/escaped path wouldn't match
 	# it at all and the file's suppressions would go undetected.
 	diff_args=(git -c core.quotePath=false diff --cached --unified=0 --no-color --diff-filter=AMR --relative --)
@@ -446,34 +429,46 @@ elif ! git diff --quiet --exit-code -- .; then
 	diff_mode="worktree"
 	diff_args=(git -c core.quotePath=false diff --unified=0 --no-color --diff-filter=AMR --relative --)
 else
+	diff_target="HEAD"
+	if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && -n "${PR_HEAD_SHA:-}" ]]; then
+		current_head_sha="$(git rev-parse --verify HEAD)"
+		second_parent_sha="$(git rev-parse --verify -q HEAD^2 2>/dev/null || true)"
+		# A pull_request checkout normally points at GitHub's synthetic merge
+		# commit. Only use its second parent when that exact commit is the PR's
+		# advertised head; topic branches can themselves contain a merge commit.
+		# Keep source links bound to the same PR-head tree used for the diff.
+		if [[ "$current_head_sha" != "$PR_HEAD_SHA" && "$second_parent_sha" == "$PR_HEAD_SHA" ]]; then
+			diff_target="HEAD^2"
+			source_sha="$PR_HEAD_SHA"
+		elif [[ "$current_head_sha" == "$PR_HEAD_SHA" ]]; then
+			source_sha="$PR_HEAD_SHA"
+		fi
+	fi
 	base_ref="$requested_base_ref"
-	used_fallback=0
-	if ! git rev-parse --verify -q "$base_ref^{commit}" >/dev/null; then
-		echo "Warning: suppression base ref '$base_ref' not found; falling back to 'HEAD~1'. This may miss inline suppressions introduced earlier in this branch." >&2
-		base_ref="HEAD~1"
-		used_fallback=1
+	if ! resolved_base="$(git rev-parse --verify -q --end-of-options "$base_ref^{commit}" 2>/dev/null)"; then
+		if [[ -n "$tracking_output" ]]; then
+			echo "suppression base ref '$base_ref' not found; cannot produce suppression evidence." >&2
+		else
+			echo "Suppression base ref '$base_ref' does not resolve to a commit." >&2
+		fi
+		exit 1
 	fi
-	if ! git rev-parse --verify -q "$base_ref^{commit}" >/dev/null; then
-		echo "No valid suppression base ref found; skipping inline suppression check." >&2
-		exit 0
+	if ! base_commit="$(git merge-base "$resolved_base" "$diff_target" 2>/dev/null)"; then
+		if [[ -n "$tracking_output" ]]; then
+			echo "Base ref '$base_ref' is not related to HEAD; cannot produce suppression evidence." >&2
+		else
+			echo "Base ref '$base_ref' cannot establish a merge base with HEAD." >&2
+		fi
+		exit 1
 	fi
-	if ! base_commit="$(git merge-base "$base_ref" HEAD 2>/dev/null)"; then
-		echo "Base ref '$base_ref' is not related to HEAD; skipping inline suppression check." >&2
-		exit 0
-	fi
-	if [[ "$used_fallback" -eq 1 ]]; then
-		diff_scope="branch changes vs fallback $base_ref (requested $requested_base_ref)"
-	else
-		diff_scope="branch changes vs $base_ref"
-	fi
+	diff_scope="branch changes vs $base_ref"
 	diff_mode="branch"
-	diff_args=(git -c core.quotePath=false diff --unified=0 --no-color --diff-filter=AMR --relative "$base_commit..HEAD" --)
+	diff_args=(git -c core.quotePath=false diff --unified=0 --no-color --diff-filter=AMR --relative "$base_commit..$diff_target" --)
 fi
 
 tmp_matches="$(create_temp_file)"
 tmp_diff="$(create_temp_file)"
 tmp_bundle="$(create_temp_file)"
-trap 'rm -f "$tmp_matches" "$tmp_diff" "$tmp_bundle"' EXIT INT TERM
 
 "${diff_args[@]}" >"$tmp_diff"
 
@@ -499,223 +494,13 @@ while IFS= read -r -d '' bundle_file; do
 	fi
 done < <(awk '/^\+\+\+ b\// { f = substr($0, 7); sub(/\t$/, "", f); printf "%s%c", f, 0 }' "$tmp_diff")
 
-set +e
-awk \
-	-v pattern_hash_strict="$marker_pattern_hash_strict" \
-	-v pattern_hash_lenient="$marker_pattern_hash_lenient" \
-	-v pattern_slash="$marker_pattern_slash" \
-	-v pattern_all="$marker_pattern_all" \
-	-v file_pattern="$source_file_pattern" \
-	-v strict_hash_file_pattern="$strict_hash_file_pattern" \
-	-v lenient_hash_file_pattern="$lenient_hash_file_pattern" \
-	-v slash_style_file_pattern="$slash_style_file_pattern" '
-BEGIN {
-	file = ""
-	line = 0
-	found = 0
-	check_file = 0
-	quote_state = ""
-	active_pattern = pattern_all
-	bundle_file = ""
-}
-# The first ARGV file is the \001-delimited content bundle built above;
-# FNR==NR is true only while reading it (FNR resets to 1 when awk moves on
-# to the diff, the second ARGV file, while NR keeps counting), so this rule
-# never fires once the actual diff scan below begins.
-FNR == NR {
-	if (substr($0, 1, 1) == "\001") {
-		bundle_file = substr($0, 2)
-		full_line_count[bundle_file] = 0
-		next
-	}
-	full_line_count[bundle_file]++
-	full_lines[bundle_file, full_line_count[bundle_file]] = $0
-	next
-}
-# The quote state to seed a hunk beginning at 1-indexed `line`: derived from
-# the complete head file bundled above, not just the surrounding diff
-# context window. Mirrors quoteStateSeedFromLines in the trusted tracker.
-function seed_quote_state(   idx, prior_count, seed) {
-	seed = ""
-	prior_count = line - 1
-	if (full_line_count[file] + 0 < prior_count) {
-		prior_count = full_line_count[file] + 0
-	}
-	for (idx = 1; idx <= prior_count; idx++) {
-		mask_quoted_regions(full_lines[file, idx], seed)
-		seed = final_quote_state
-	}
-	return seed
-}
-# Checking only the character immediately preceding a candidate comment
-# delimiter misses a marker preceded by ordinary text inside an otherwise
-# still-open string literal, e.g. `"Use //nolint to suppress"`. Blanking
-# out the interior of every quoted region (single/double/backtick, with
-# backslash-escaping) before matching removes any comment-delimiter-shaped
-# text found only inside a string, while leaving real code -- including a
-# delimiter immediately after a *closed* string, e.g. `"done" //nosec` --
-# untouched. Mirrors isInsideQuotedRegion in the trusted tracker exactly so
-# both detectors agree on what counts as a suppression.
-function mask_quoted_regions(s, initial_quote,    result, i, c, quote, n, narrow_single_quote, past_comment_start, shell_language, no_escapes_in_this_quote, strict_hash_boundary_language) {
-	result = ""
-	quote = initial_quote
-	n = length(s)
-	past_comment_start = 0
-	# "#" does not follow one universal boundary rule: Python/Ruby start a
-	# comment with "#" anywhere outside a string, but YAML/shell require it
-	# free-standing. Mirrors STRICT_HASH_BOUNDARY_EXTENSIONS in the trusted
-	# tracker.
-	strict_hash_boundary_language = (tolower(file) ~ /\.(bash|ksh|sh|ya?ml|zsh)$/)
-	# Rust and C/C++ have no multi-character single-quoted strings: a
-	# leading apostrophe is either a self-contained char literal (two or
-	# three characters, e.g. x or a backslash escape, between two
-	# apostrophes), a Rust lifetime (e.g. static or a), or a C++14 digit
-	# separator grouping the digits of a large number -- none of which
-	# close the way a real string does. Treating every apostrophe as a
-	# string delimiter would let one of these swallow the rest of the
-	# line, hiding a real suppression comment after it.
-	narrow_single_quote = (tolower(file) ~ /\.(rs|c|cc|cpp|cxx|h|hh|hpp)$/)
-	# POSIX shell single-quoted strings have no escape character at all: a
-	# backslash inside one is literal, and the string closes at the very
-	# next apostrophe -- there is no way to escape a quote within single
-	# quotes. Treating "\" as escaping the following character there, the
-	# way it does for every other quote/language combination, would let a
-	# trailing backslash before the closing quote swallow that quote as
-	# escaped content, leaving the string open and masking a real
-	# suppression comment that follows it on the same line.
-	shell_language = (tolower(file) ~ /\.(bash|ksh|sh|zsh)$/)
-	for (i = 1; i <= n; i++) {
-		c = substr(s, i, 1)
-		if (quote != "") {
-			no_escapes_in_this_quote = (quote == "'"'"'" && shell_language)
-			if (c == "\\" && i < n && !no_escapes_in_this_quote) {
-				result = result "xx"
-				i++
-				continue
-			}
-			if (c == quote) {
-				result = result c
-				quote = ""
-			} else {
-				result = result "x"
-			}
-			continue
-		}
-		if (c == "'"'"'" && narrow_single_quote) {
-			if (substr(s, i + 1, 1) == "\\" && substr(s, i + 3, 1) == "'"'"'") {
-				result = result c "xx" "'"'"'"
-				i += 3
-			} else if (substr(s, i + 1, 1) != "'"'"'" && substr(s, i + 2, 1) == "'"'"'") {
-				result = result c "x" "'"'"'"
-				i += 2
-			} else {
-				result = result c
-			}
-			continue
-		}
-		if ((c == "/" && substr(s, i + 1, 1) == "/") || c == "#") {
-			# A genuine line-comment delimiter outside any quoted region
-			# does not itself change how the rest of the line is masked
-			# (a well-formed quoted span later in the same comment, e.g.
-			# a backtick-quoted example, still needs its interior masked
-			# so example marker text is not mistaken for a real one); it
-			# only marks that a quote left dangling at end of line from
-			# here on is comment prose, not an unterminated string, and
-			# must not carry into the next line.
-			if (c == "#" && strict_hash_boundary_language) {
-				if (i == 1 || substr(s, i - 1, 1) ~ /[[:space:]]/) {
-					past_comment_start = 1
-				}
-			} else if (i == 1 || substr(s, i - 1, 1) != ":") {
-				past_comment_start = 1
-			}
-		}
-		if (c == "\"" || c == "'"'"'" || c == "`") {
-			quote = c
-			result = result c
-			continue
-		}
-		result = result c
-	}
-	final_quote_state = (past_comment_start ? "" : quote)
-	return result
-}
-/^\+\+\+ b\// {
-	file = substr($0, 7)
-	# Git appends a trailing tab to disambiguate a "+++ b/<path>" header
-	# when <path> itself needs it (e.g. contains a space); strip it so
-	# the extension patterns "$" anchor still matches the real filename.
-	sub(/\t$/, "", file)
-	check_file = (tolower(file) ~ file_pattern)
-	if (tolower(file) ~ strict_hash_file_pattern) {
-		active_pattern = pattern_hash_strict
-	} else if (tolower(file) ~ lenient_hash_file_pattern) {
-		active_pattern = pattern_hash_lenient
-	} else if (tolower(file) ~ slash_style_file_pattern) {
-		active_pattern = pattern_slash
-	} else {
-		active_pattern = pattern_all
-	}
-	quote_state = ""
-	next
-}
-/^@@ / {
-	hunk = $0
-	sub(/^@@ -[0-9]+(,[0-9]+)? \+/, "", hunk)
-	sub(/ .*/, "", hunk)
-	split(hunk, parts, ",")
-	line = parts[1] + 0
-	# A zero-context diff (--unified=0) has no unchanged lines between
-	# hunks, so within one hunk consecutive added lines are genuinely
-	# adjacent in the resulting file; but across the gap to the next hunk
-	# there is unseen content this diff never reads. Derive the state from
-	# the complete head file bundled above instead of guessing "no open
-	# quote".
-	quote_state = seed_quote_state()
-	next
-}
-/^\+/ {
-	# The genuine "+++ b/..." file header is already consumed and
-	# skipped by the rule above (which reaches this line first and
-	# "next"s past it); excluding "^\+\+\+" here too would also discard
-	# a real added line whose own content happens to start with two
-	# extra plus characters (e.g. an added C/C++ increment statement).
-	content = substr($0, 2)
-	# A CRLF-encoded file preserves a trailing "\r" as part of a diff
-	# line content; stripping it keeps this content -- and the
-	# fingerprint/pair record built from it -- identical to what the
-	# trusted tracker computes for the same line, which strips it too.
-	sub(/\r$/, "", content)
-	# Use POSIX tolower() instead of gawk IGNORECASE so this works with BSD awk and mawk.
-	# Quote state carries across added lines within a hunk: a multi-line
-	# string (e.g. a JavaScript template literal) that closes partway
-	# through a later line must not make that later scan think the
-	# closing delimiter opens a new quoted region, which would mask a
-	# real suppression comment following it on the same line.
-	masked = mask_quoted_regions(content, quote_state)
-	quote_state = final_quote_state
-	if (check_file && tolower(masked) ~ active_pattern) {
-		# NUL-delimited fields: a colon or newline delimiter would be ambiguous
-		# for file paths or diff content that legitimately contain those bytes.
-		printf "%s%c%d%c%s%c", file, 0, line, 0, content, 0
-		found = 1
-	}
-	line++
-	next
-}
-END {
-	exit(found ? 1 : 0)
-}
-' "$tmp_bundle" "$tmp_diff" >"$tmp_matches"
-awk_status=$?
-set -e
+node "$ROOT_DIR/scripts/inline_suppression_tracker_cli.mjs" <"$tmp_bundle" 3<"$tmp_diff" >"$tmp_matches"
 
-if [[ "$awk_status" -ne 0 ]]; then
-	if [[ "$awk_status" -ne 1 || ! -s "$tmp_matches" ]]; then
-		exit "$awk_status"
-	fi
+if [[ -s "$tmp_matches" ]]; then
 	echo "Inline suppression markers require tracking metadata in $diff_scope." >&2
-	tr '\0' '\n' <"$tmp_matches" >&2
+	while IFS= read -r -d '' file && IFS= read -r -d '' line && IFS= read -r -d '' content && IFS= read -r -d '' marker_scope; do
+		printf '%s\n' "$file" "$line" "$content" >&2
+	done <"$tmp_matches"
 	echo "Each new suppression must include same-line rationale, owner, and remove-when metadata." >&2
 	case "$tracking_mode" in
 		detect)
@@ -731,6 +516,9 @@ if [[ "$awk_status" -ne 0 ]]; then
 			;;
 		track)
 			track_records_with_gh "$tmp_matches"
+			if [[ -n "$tracking_output" ]]; then
+				write_tracking_records "$tracking_output" "$tmp_matches"
+			fi
 			echo "Inline suppression tracking passed ($diff_scope)"
 			exit 0
 			;;
@@ -741,4 +529,7 @@ if [[ "$awk_status" -ne 0 ]]; then
 	esac
 fi
 
+if [[ -n "$tracking_output" ]]; then
+	write_tracking_records "$tracking_output" "$tmp_matches"
+fi
 echo "Inline suppression check passed ($diff_scope)"

@@ -1,31 +1,44 @@
 package kotlinandroid
 
 import (
+	"context"
+
+	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/ben-ranford/lopper/internal/lang/shared"
 )
 
 var gradleLockCoordinatePattern = regexp.MustCompile(`^\s*([^:#=\s]+):([^:#=\s]+):([^=\s]+)(?:\s*=.*)?$`)
 
 func parseGradleLockfiles(repoPath string) ([]dependencyDescriptor, bool, []string) {
-	parser := func(files []discoveredGradleFile) ([]dependencyDescriptor, []string) {
-		return parseGradleLockfileFiles(files), nil
+	var descriptors []dependencyDescriptor
+	discovery, walkErr := streamGradleLockfiles(repoPath, func(_, content string) {
+		descriptors = append(descriptors, detachGradleDescriptors(parseGradleLockfileContent(content))...)
+	})
+	warnings := discovery.Warnings
+	if walkErr != nil {
+		warnings = append(warnings, fmt.Sprintf("unable to scan lockfiles: %v", walkErr))
 	}
-	return collectGradleFileDescriptorsWithWarnings(repoPath, discoverGradleLockfiles, parser, "lockfiles")
-}
-
-func parseGradleLockfileFiles(files []discoveredGradleFile) []dependencyDescriptor {
-	descriptors := make([]dependencyDescriptor, 0)
-	for _, file := range files {
-		descriptors = append(descriptors, parseGradleLockfileContent(file.Content)...)
-	}
-	return dedupeDescriptors(descriptors)
+	return dedupeDescriptors(descriptors), discovery.Matched, shared.DedupeWarnings(warnings)
 }
 
 func parseGradleLockfileContent(content string) []dependencyDescriptor {
+	descriptors, err := parseGradleLockfileContentContext(context.Background(), content)
+	if err != nil {
+		return nil
+	}
+	return descriptors
+}
+
+func parseGradleLockfileContentContext(ctx context.Context, content string) ([]dependencyDescriptor, error) {
 	lines := strings.Split(content, "\n")
 	descriptors := make([]dependencyDescriptor, 0, len(lines))
 	for _, line := range lines {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
@@ -47,5 +60,13 @@ func parseGradleLockfileContent(content string) []dependencyDescriptor {
 			Version:  version,
 		})
 	}
-	return descriptors
+	return descriptors, ctx.Err()
+}
+
+func parseGradleLockfileFiles(files []discoveredGradleFile) []dependencyDescriptor {
+	var descriptors []dependencyDescriptor
+	for _, file := range files {
+		descriptors = append(descriptors, detachGradleDescriptors(parseGradleLockfileContent(file.Content))...)
+	}
+	return dedupeDescriptors(descriptors)
 }

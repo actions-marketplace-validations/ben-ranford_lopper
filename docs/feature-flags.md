@@ -10,6 +10,10 @@ Flags are registered in `internal/featureflags/features.json`, can be enabled by
 | `preview` | Merged but still under validation, rollout, or API review. | Disabled in `dev` and `release` builds unless explicitly enabled. Enabled by default in `rolling` builds. |
 | `stable` | Accepted as normal behavior for all supported users. | Enabled by default in every build channel. |
 
+Preview flags with `explicitOnly: true` stay disabled by default in every build
+channel, including rolling. Users can still enable them explicitly. The
+graduation helper clears this restriction when promoting a flag to stable.
+
 Merging an implementation PR does not by itself graduate a feature.
 When a feature issue is targeted to a stable release, keep that issue open until its registry lifecycle changes from `preview` to `stable` and the behavior is ready to be a release default; do not split graduation into a second issue.
 
@@ -63,7 +67,14 @@ The PR enforcement workflow keeps a sticky report on feature PRs and on any PR t
 ## User Activation
 
 Preview flags can be enabled or disabled by code or name.
-CLI flags override config:
+For `analyse`, `pr-review`, and `tui`, explicit CLI choices override the effective repository/policy-pack configuration for the same feature. Configuration overrides build-channel and release-lock defaults; unrelated feature choices retain their existing values. Names, immutable codes, and supported deprecated aliases identify the same feature.
+
+Interactive Stave launches also support a personal preview preference, below
+CLI and repository/policy choices but above defaults. This is dedicated UI
+consent, not a global feature settings system. See [personal preview choice](stave-tui-preview.md#personal-preview-choice)
+for eligibility, storage, `--ui-preference=stave|legacy|ask`, and recovery.
+
+For example:
 
 ```bash
 lopper analyse lodash \
@@ -83,12 +94,27 @@ Repo config uses a `features` section:
 features:
   enable:
     - LOP-FEAT-0001
-  disable:
-    - example-preview
 ```
 
-The same flag cannot be enabled and disabled in one resolved run.
-Unknown feature names or codes fail parsing so stale config is visible.
+With `features.enable: [LOP-FEAT-0001]` in config, `--disable-feature LOP-FEAT-0001` temporarily disables that feature for one invocation. Conversely, `features.disable: [LOP-FEAT-0001]` with `--enable-feature LOP-FEAT-0001` enables it. These CLI overrides do not edit configuration files. The same precedence applies to `lopper pr-review --base <sha> --head <sha>`.
+
+Within either config or CLI arguments, enabling and disabling the same feature is still an error, including through different names or codes. Unknown references and conflicts in effective configuration remain errors even when a CLI choice would override them. Deprecated aliases still produce warnings when their configuration choice is overridden.
+
+Policy-pack traversal and list semantics are unchanged: later packs and local configuration replace an explicitly supplied enable or disable list, and an explicit empty list clears its inherited values before CLI choices are applied.
+
+### Command configuration coverage
+
+| Command | Repository feature configuration | Explicit feature CLI overrides |
+| --- | --- | --- |
+| `analyse`, `pr-review` | Discovered config or `--config`, including policy packs | Yes; CLI wins per feature |
+| `tui`, bare `lopper` | Discovered config under the selected repository; `tui --config` accepts absolute or repository-relative paths | Yes for `tui`; bare `lopper` uses the current repository |
+| `dashboard` | Repository `features` are not loaded for activation; its `--config` selects dashboard configuration | Yes |
+| `baseline`, `advisory`, `profile` | Repository `features` are not loaded for activation | Yes on their supported operations |
+| `mcp` server startup | Repository `features` are not loaded for server activation | Yes; controls server startup features |
+| MCP tool calls | Analysis, codemod apply, and baseline save load repository/policy-pack features; `list_languages` does so when `repoPath` or `configPath` is supplied. Dashboard baseline save does not load repository features. | Tool arguments `enableFeatures` and `disableFeatures` are combined with config; opposing choices produce a conflict rather than overriding config |
+| `features` | Reports build/channel/release defaults, not repository configuration | No enable/disable overrides |
+
+TUI discovery uses `.lopper.yml`, `.lopper.yaml`, then `lopper.json`. Invalid discovered files and missing explicit paths fail before the UI starts. Config support does not introduce prompts or write preferences. For Stave, an effective config enable counts as explicit consent just like `--enable-feature`; defaults alone never select the preview. See [Stave activation and rollback](stave-tui-preview.md).
 
 Stable features may keep deprecated legacy names for one major release boundary.
 When a stable feature drops a `-preview` suffix, use the stable name in docs, examples, release reports, and manifests; keep the old preview name in `deprecatedNames` so existing config and explicit rollback commands continue to resolve.
@@ -228,8 +254,7 @@ Release-please PRs also receive an automated sticky comment with the same releas
 - edit `internal/featureflags/release_locks.json` to ship a preview flag default-on for that release only
 - run `graduate-feature.yml` to open a dedicated PR that changes a flag from `preview` to `stable`
 
-After a stable release publishes, the release workflow stamps `firstStableRelease` on any flags that shipped in that release for the first time.
-Subsequent release PR comments treat only unstamped preview flags as first-release graduation candidates.
+After a stable release publishes, the release workflow stamps `firstStableRelease` on any flags that shipped in that release for the first time. The stamp records shipping history only: release PR comments list every flag whose lifecycle remains `preview` as a graduation candidate, whether or not it has a stamp.
 
 ## Graduation
 
@@ -266,7 +291,8 @@ gh workflow run graduate-feature.yml \
   -f release_lock_notes="Remove future locks for this feature after the PR merges."
 ```
 
-The workflow changes only the registry lifecycle and opens a PR.
+The workflow promotes the registry lifecycle to stable, clears `explicitOnly`,
+and opens a PR.
 It does not merge the PR, remove release locks automatically, or infer stability from release-please.
 It defaults the graduation PR to the `v1.6.0` milestone and `target-series:1.6.x` label.
 Use the optional `issue` and `milestone` inputs when the graduation belongs somewhere other than the current feature flagging rollout issue.

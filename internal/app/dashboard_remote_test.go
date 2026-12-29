@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ben-ranford/lopper/internal/dashboard"
 	"github.com/ben-ranford/lopper/internal/featureflags"
@@ -79,6 +80,11 @@ func TestReposFromDashboardConfigRemoteRevisionValidation(t *testing.T) {
 		{
 			name: "short commit",
 			repo: dashboard.ConfigRepo{RepoURL: testHTTPSRepoURL, Commit: "abc123"},
+			want: "full 40- or 64-character hex SHA",
+		},
+		{
+			name: "full length non-hex commit",
+			repo: dashboard.ConfigRepo{RepoURL: testHTTPSRepoURL, Commit: strings.Repeat("a", 39) + "g"},
 			want: "full 40- or 64-character hex SHA",
 		},
 		{
@@ -356,6 +362,85 @@ func TestExecuteDashboardReportsRepoURLCheckoutFailure(t *testing.T) {
 	}
 	if len(reportData.SourceWarnings) != 1 || !strings.Contains(reportData.SourceWarnings[0], "materialize repoUrl") {
 		t.Fatalf("expected dashboard warning for materialization failure, got %#v", reportData.SourceWarnings)
+	}
+}
+
+func TestExecuteDashboardBoundsHangingRepoURLAndContinuesOtherRepos(t *testing.T) {
+	withFakeDashboardGit(t, func(ctx context.Context, gitPath string, args ...string) (*exec.Cmd, error) {
+		if strings.Contains(strings.Join(args, " "), "clone") {
+			// A bounded materializer supplies a child context with a deadline.
+			// The pre-fix implementation forwards context.Background(), so the
+			// fake clone deliberately hangs there and trips this test's watchdog.
+			if _, ok := ctx.Deadline(); ok {
+				return exec.CommandContext(ctx, fixedTestBinary(t, "true")), nil
+			}
+			return exec.CommandContext(ctx, fixedTestBinary(t, "sleep"), "30"), nil
+		}
+		return exec.CommandContext(ctx, fixedTestBinary(t, "true")), nil
+	})
+
+	cacheRoot := t.TempDir()
+	t.Setenv(dashboardRepoCacheEnv, cacheRoot)
+
+	localRepo := t.TempDir()
+	testutil.MustWriteFile(t, filepath.Join(localRepo, "go.mod"), "module example.com/local\n\ngo 1.22\n")
+
+	configPath := filepath.Join(t.TempDir(), "lopper-org.yml")
+	config := "dashboard:\n" +
+		"  repos:\n" +
+		"    - repoUrl: https://example.invalid/org/hangs.git\n" +
+		"      name: Hanging Remote\n" +
+		"    - path: " + localRepo + "\n" +
+		"      name: Local\n" +
+		"  output: json\n"
+	testutil.MustWriteFile(t, configPath, config)
+
+	analyzer := &mapAnalyzer{}
+	application := &App{Analyzer: analyzer}
+	req := DefaultRequest()
+	req.Mode = ModeDashboard
+	req.Dashboard.ConfigPath = configPath
+	req.Dashboard.Format = "json"
+	req.Dashboard.Features = enabledDashboardRemoteReposFeatures(t)
+
+	type executeResult struct {
+		output string
+		err    error
+	}
+	done := make(chan executeResult, 1)
+	start := time.Now()
+	go func() {
+		output, err := application.Execute(context.Background(), req)
+		done <- executeResult{output: output, err: err}
+	}()
+
+	select {
+	case result := <-done:
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("dashboard execution took %s; a hanging repoUrl must not block the whole run", elapsed)
+		}
+		if result.err != nil {
+			t.Fatalf("execute dashboard with a hanging repoUrl: %v", result.err)
+		}
+		reportData := dashboard.Report{}
+		if err := json.Unmarshal([]byte(result.output), &reportData); err != nil {
+			t.Fatalf("unmarshal dashboard report: %v", err)
+		}
+		if len(reportData.Repos) != 2 {
+			t.Fatalf("expected two repo results, got %#v", reportData.Repos)
+		}
+		hanging, local := reportData.Repos[0], reportData.Repos[1]
+		if hanging.Name != "Hanging Remote" || !strings.Contains(hanging.Error, "materialize repoUrl") {
+			t.Fatalf("expected a bounded per-repo error for the hanging remote, got %#v", hanging)
+		}
+		if local.Name != "Local" || local.Error != "" {
+			t.Fatalf("expected the local repo to still be analyzed despite the hanging remote, got %#v", local)
+		}
+		if len(analyzer.calls) != 1 {
+			t.Fatalf("expected only the local repo to reach analysis, got %#v", analyzer.calls)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("dashboard execution did not return: a hanging repoUrl blocked the whole run indefinitely")
 	}
 }
 
@@ -811,7 +896,7 @@ func TestDashboardCheckoutHelpers(t *testing.T) {
 	assertPathWithinDir(t, root, filepath.Join(root, "child"), true, "expected child directory to be within cache root")
 	assertPathWithinDir(t, root, root, true, "expected cache root to be within itself")
 	assertPathWithinDir(t, "relative", filepath.Join(root, "child"), false, "expected mixed relative and absolute paths to be rejected")
-	if _, err := dashboardCheckoutPath("relative", spec, dashboard.RepoRevision{}); err == nil || !strings.Contains(err.Error(), "absolute") {
+	if _, err := dashboardCheckoutPath("relative", spec, dashboard.RepoRevision{}, false); err == nil || !strings.Contains(err.Error(), "absolute") {
 		t.Fatalf("expected relative checkout root error, got %v", err)
 	}
 
@@ -954,6 +1039,7 @@ func fixedTestBinary(t *testing.T, name string) string {
 		"true":   {"/usr/bin/true", "/bin/true"},
 		"false":  {"/usr/bin/false", "/bin/false"},
 		"printf": {"/usr/bin/printf", "/bin/printf"},
+		"sleep":  {"/usr/bin/sleep", "/bin/sleep"},
 	}
 	for _, candidate := range candidates[name] {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
@@ -979,7 +1065,7 @@ func mustDashboardCheckoutPath(t *testing.T, cacheRoot string, spec dashboardRep
 	if len(revision) > 0 {
 		resolvedRevision = revision[0]
 	}
-	checkoutPath, err := dashboardCheckoutPath(cacheRoot, spec, resolvedRevision)
+	checkoutPath, err := dashboardCheckoutPath(cacheRoot, spec, resolvedRevision, false)
 	if err != nil {
 		t.Fatalf("dashboard checkout path: %v", err)
 	}

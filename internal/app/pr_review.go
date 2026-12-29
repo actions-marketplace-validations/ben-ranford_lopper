@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ben-ranford/lopper/internal/analysis"
+	"github.com/ben-ranford/lopper/internal/collections"
 	"github.com/ben-ranford/lopper/internal/gitexec"
 	"github.com/ben-ranford/lopper/internal/report"
 	"github.com/ben-ranford/lopper/internal/report/pep440"
@@ -426,6 +427,10 @@ func (a *App) runPRReviewPostStages(ctx context.Context, reportData report.Repor
 		func(_ context.Context, reportData report.Report) (report.Report, error) {
 			return applyVulnerabilityExceptionsToReport(reportData, req.VulnerabilityExceptions, now), nil
 		},
+		func(_ context.Context, reportData report.Report) (report.Report, error) {
+			report.FinalizeDerivedState(&reportData)
+			return reportData, nil
+		},
 	})
 }
 
@@ -498,7 +503,7 @@ func collectPRReviewWarnings(input prReviewArtifactInput) []string {
 			warnings = append(warnings, fmt.Sprintf("head %s: %s", shortPRReviewRevision(input.headSHA), trimmed))
 		}
 	}
-	return uniqueSortedStrings(warnings)
+	return report.SortedUniqueTrimmedStrings(warnings)
 }
 
 func shortPRReviewRevision(sha string) string {
@@ -561,25 +566,30 @@ func prReviewVersionRows(baseReport, headReport report.Report, category string) 
 		if ecosystem == "" {
 			ecosystem = dependencyIdentityEcosystem(headDep)
 		}
-		versionCategory := prReviewVersionCategoryForEcosystem(ecosystem, baseVersion, headVersion)
+		versionCategory, comparableVersions := prReviewVersionCategoryForEcosystem(ecosystem, baseVersion, headVersion)
 		if versionCategory != category {
+			continue
+		}
+		if comparableVersions && report.CanonicalPackageEcosystem(ecosystem) != "pypi" &&
+			strings.TrimLeft(baseVersion, "vV") == strings.TrimLeft(headVersion, "vV") {
 			continue
 		}
 		row := prReviewRowForPair(category, baseDep, headDep)
 		row.VersionChange = versionCategory
 		row.Regression = versionCategory == prReviewCategoryDowngraded
 		row.Evidence = append(row.Evidence, "identity versions differ")
-		row.Evidence = appendVersionOrderingEvidence(row.Evidence, versionCategory)
+		row.Evidence = appendVersionOrderingEvidence(row.Evidence, versionCategory, comparableVersions)
 		rows = append(rows, row)
 	}
 	return rows
 }
 
 func prReviewVersionCategory(baseVersion, headVersion string) string {
-	return prReviewVersionCategoryForEcosystem("", baseVersion, headVersion)
+	category, _ := prReviewVersionCategoryForEcosystem("", baseVersion, headVersion)
+	return category
 }
 
-func prReviewVersionCategoryForEcosystem(ecosystem, baseVersion, headVersion string) string {
+func prReviewVersionCategoryForEcosystem(ecosystem, baseVersion, headVersion string) (string, bool) {
 	var (
 		cmp               int
 		comparableVersion bool
@@ -590,20 +600,23 @@ func prReviewVersionCategoryForEcosystem(ecosystem, baseVersion, headVersion str
 		cmp, comparableVersion = report.CompareSemanticVersions(baseVersion, headVersion)
 	}
 	if !comparableVersion {
-		return prReviewCategoryVersionChanged
+		return prReviewCategoryVersionChanged, false
 	}
 	switch {
 	case cmp < 0:
-		return prReviewCategoryUpgraded
+		return prReviewCategoryUpgraded, true
 	case cmp > 0:
-		return prReviewCategoryDowngraded
+		return prReviewCategoryDowngraded, true
 	default:
-		return prReviewCategoryVersionChanged
+		return prReviewCategoryVersionChanged, true
 	}
 }
 
-func appendVersionOrderingEvidence(evidence []string, category string) []string {
+func appendVersionOrderingEvidence(evidence []string, category string, comparableVersions bool) []string {
 	if category == prReviewCategoryVersionChanged {
+		if comparableVersions {
+			return append(evidence, "version precedence is equal; artifact identities differ")
+		}
 		return append(evidence, "version ordering was not inferred")
 	}
 	return evidence
@@ -1006,20 +1019,7 @@ func dependencyIdentityEvidence(dep report.DependencyReport) []string {
 }
 
 func compactPRReviewEvidence(values []string) []string {
-	seen := map[string]struct{}{}
-	out := make([]string, 0, len(values))
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		if _, ok := seen[value]; ok {
-			continue
-		}
-		seen[value] = struct{}{}
-		out = append(out, value)
-	}
-	return out
+	return collections.UniqueTrimmedStrings(values)
 }
 
 func sortPRReviewRows(rows []prReviewRow) {

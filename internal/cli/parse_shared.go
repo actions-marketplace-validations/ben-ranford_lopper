@@ -20,7 +20,7 @@ func parseFlagSet(fs *flag.FlagSet, args []string) error {
 	return nil
 }
 
-func resolveScopePatterns(visited map[string]bool, flagName string, cliValues []string, configValues []string) []string {
+func resolveScopePatterns(visited map[string]bool, flagName string, cliValues, configValues []string) []string {
 	if visited[flagName] {
 		if len(cliValues) == 0 {
 			return nil
@@ -160,6 +160,7 @@ func normalizeArgs(args []string) ([]string, error) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			flags = append(flags, "--")
 			positionals = append(positionals, args[i+1:]...)
 			break
 		}
@@ -209,7 +210,7 @@ func flagNeedsValue(arg string) bool {
 		return false
 	}
 	switch arg {
-	case "--repo", "--top", "--scope-mode", "--format", "--channel", "--release", "--cache-path", "--fail-on-increase", "--threshold-fail-on-increase", "--threshold-low-confidence-warning", "--threshold-min-usage-percent", "--threshold-max-uncertain-imports", "--threshold-reachable-vuln-priority", "--score-weight-usage", "--score-weight-impact", "--score-weight-confidence", "--license-deny", "--language", "--runtime-profile", "--baseline", "--baseline-store", "--baseline-key", "--baseline-label", "--runtime-trace", "--runtime-test-command", "--advisory-source", "--config", "--enable-feature", "--disable-feature", "--include", "--exclude", "--lockfile-drift-policy", "--notify-on", "--notify-slack", "--notify-teams", "--snapshot", "--filter", "--sort", "--page-size", "--repos", "--store", "--limit", "--base", "--head", "--material-waste-bytes", "--max-rows", "--output", "-o":
+	case "--repo", "--top", "--scope-mode", "--format", "--channel", "--release", "--cache-path", "--fail-on-increase", "--threshold-fail-on-increase", "--threshold-low-confidence-warning", "--threshold-min-usage-percent", "--threshold-max-uncertain-imports", "--threshold-reachable-vuln-priority", "--score-weight-usage", "--score-weight-impact", "--score-weight-confidence", "--license-deny", "--language", "--runtime-profile", "--baseline", "--baseline-store", "--baseline-key", "--baseline-label", "--runtime-trace", "--runtime-test-command", "--advisory-source", "--config", "--enable-feature", "--disable-feature", "--include", "--exclude", "--lockfile-drift-policy", "--notify-on", "--notify-slack", "--notify-teams", "--snapshot", "--ui-preference", "--filter", "--sort", "--page-size", "--repos", "--store", "--limit", "--base", "--head", "--material-waste-bytes", "--max-rows", "--output", "-o":
 		return true
 	default:
 		return false

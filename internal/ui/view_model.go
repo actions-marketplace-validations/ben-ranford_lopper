@@ -1,6 +1,11 @@
 package ui
 
-import "github.com/ben-ranford/lopper/internal/report"
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/ben-ranford/lopper/internal/report"
+)
 
 type summaryDependencyView struct {
 	Language               string
@@ -31,6 +36,31 @@ type summaryReportView struct {
 	Dependencies        []summaryDependencyView
 }
 
+// cloneSummaryReportView takes a value snapshot through the public report
+// representation. This deliberately avoids marshaling summaryReportView
+// directly: its private detail field is derived data and would otherwise be
+// silently lost. The mapper reconstructs that detail deterministically.
+func cloneSummaryReportView(view summaryReportView) (summaryReportView, error) {
+	data, err := json.Marshal(report.Report{
+		UsageUncertainty:    view.UsageUncertainty,
+		Scope:               view.Scope,
+		Cache:               view.Cache,
+		EffectiveThresholds: view.EffectiveThresholds,
+		EffectivePolicy:     view.EffectivePolicy,
+		BaselineComparison:  view.BaselineComparison,
+		Warnings:            append([]string(nil), view.Warnings...),
+		Dependencies:        summaryViewDependenciesToReport(view.Dependencies),
+	})
+	if err != nil {
+		return summaryReportView{}, fmt.Errorf("summary report snapshot is not JSON-safe: %w", err)
+	}
+	var cloned report.Report
+	if err := json.Unmarshal(data, &cloned); err != nil {
+		return summaryReportView{}, fmt.Errorf("summary report snapshot decode failed: %w", err)
+	}
+	return mapSummaryReportView(cloned), nil
+}
+
 type summaryDisplayView struct {
 	UsageUncertainty    *report.UsageUncertainty
 	Scope               *report.ScopeMetadata
@@ -51,7 +81,7 @@ func newSummaryFormatter(formatter *report.Formatter) summaryFormatter {
 		formatter = report.NewFormatter()
 	}
 	return func(view summaryDisplayView) (string, error) {
-		return formatter.Format(summaryDisplayViewToReport(view), report.FormatTable)
+		return formatter.FormatTableView(summaryDisplayViewToReport(view))
 	}
 }
 
@@ -66,6 +96,10 @@ func mapSummaryReportView(reportData report.Report) summaryReportView {
 		Warnings:            append([]string(nil), reportData.Warnings...),
 		Dependencies:        mapSummaryDependencies(reportData.Dependencies, reportData.BaselineComparison),
 	}
+}
+
+func summaryViewToReport(view summaryReportView) report.Report {
+	return report.Report{UsageUncertainty: view.UsageUncertainty, Scope: view.Scope, Cache: view.Cache, EffectiveThresholds: view.EffectiveThresholds, EffectivePolicy: view.EffectivePolicy, BaselineComparison: view.BaselineComparison, Warnings: append([]string(nil), view.Warnings...), Dependencies: summaryViewDependenciesToReport(view.Dependencies)}
 }
 
 func mapSummaryDependencies(dependencies []report.DependencyReport, comparison *report.BaselineComparison) []summaryDependencyView {
@@ -106,8 +140,9 @@ func summaryDependencyDetailView(dep summaryDependencyView) detailDependencyView
 	return mapDetailDependencyView(summaryDependencyToReport(dep))
 }
 
-func buildSummaryDisplayView(base summaryReportView, sorted []summaryDependencyView, paged []summaryDependencyView) summaryDisplayView {
-	summaryDeps := summaryViewDependenciesToReport(sorted)
+func buildSummaryDisplayView(base summaryReportView, sorted, paged []summaryDependencyView) summaryDisplayView {
+	filteredReport := report.Report{Dependencies: summaryViewDependenciesToReport(sorted)}
+	report.FinalizeDerivedState(&filteredReport)
 	return summaryDisplayView{
 		UsageUncertainty:    base.UsageUncertainty,
 		Scope:               base.Scope,
@@ -116,8 +151,8 @@ func buildSummaryDisplayView(base summaryReportView, sorted []summaryDependencyV
 		EffectivePolicy:     base.EffectivePolicy,
 		BaselineComparison:  base.BaselineComparison,
 		Warnings:            append([]string(nil), base.Warnings...),
-		Summary:             report.ComputeSummary(summaryDeps),
-		LanguageBreakdown:   report.ComputeLanguageBreakdown(summaryDeps),
+		Summary:             filteredReport.Summary,
+		LanguageBreakdown:   filteredReport.LanguageBreakdown,
 		Dependencies:        append([]summaryDependencyView(nil), paged...),
 	}
 }
@@ -407,7 +442,7 @@ func mapDetailRuntimeUsage(usage *report.RuntimeUsage) *detailRuntimeUsageView {
 	}
 }
 
-func mapDetailViews[Input any, View any](items []Input, mapItem func(Input) View) []View {
+func mapDetailViews[Input, View any](items []Input, mapItem func(Input) View) []View {
 	views := make([]View, 0, len(items))
 	for _, item := range items {
 		views = append(views, mapItem(item))

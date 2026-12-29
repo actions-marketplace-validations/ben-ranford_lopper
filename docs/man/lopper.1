@@ -1,15 +1,19 @@
-.TH LOPPER 1 "2026-07-12" "lopper" "User Commands"
+.TH LOPPER 1 "1970-01-01" "lopper" "User Commands"
 .SH NAME
 lopper \- local-first CLI/TUI for dependency surface analysis
 .SH SYNOPSIS
 .nf
 lopper [--version] [tui]
-lopper tui [--repo PATH] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell]
+lopper tui [--repo PATH] [--config PATH] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell]
 lopper analyse --top N [options]
 lopper analyse <dependency> [options]
 lopper dashboard [--repos PATH1,PATH2 | --config PATH]
 lopper baseline list [options]
 lopper baseline show KEY [options]
+lopper advisory sync osv --cache-path PATH [options]
+lopper advisory status --cache-path PATH [options]
+lopper pr-review --base SHA --head SHA [options]
+lopper features [options]
 lopper profile apply strict|balanced|noise-reduction [options]
 lopper mcp
 .fi
@@ -19,13 +23,16 @@ This man page is generated from the built-in command usage output.
 Usage and options:
 .nf
   lopper [--version] [tui]
-  lopper tui [--repo PATH] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell] [--top N] [--filter TEXT] [--sort name|waste] [--page-size N] [--snapshot PATH] [--baseline PATH] [--baseline-store DIR] [--baseline-key KEY]
+  lopper tui [--repo PATH] [--config PATH] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell] [--top N] [--filter TEXT] [--sort name|waste] [--page-size N] [--ui-preference stave|legacy|ask] [--snapshot PATH] [--baseline PATH] [--baseline-store DIR] [--baseline-key KEY]
   lopper analyse <dependency> [--repo PATH] [--scope-mode repo|package|changed-packages] [--format table|csv|json|sarif|pr-comment|cyclonedx-json] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell] [--cache=true|false] [--cache-path PATH] [--cache-readonly] [--runtime-profile node-import|node-require|browser-import|browser-require] [--baseline PATH] [--baseline-store DIR] [--baseline-key KEY] [--save-baseline] [--baseline-label LABEL] [--runtime-trace PATH] [--runtime-test-command CMD] [--advisory-source PATH] [--config PATH] [--include GLOBS] [--exclude GLOBS] [--lockfile-drift-policy off|warn|fail] [--license-deny SPDXS] [--license-fail-on-deny] [--license-provenance-registry] [--notify-on always|breach|regression|improvement] [--notify-slack URL] [--notify-teams URL] [--enable-feature NAME] [--disable-feature NAME] [--suggest-only | (--apply-codemod --apply-codemod-confirm [--allow-dirty])]
   lopper analyse --top N [--repo PATH] [--scope-mode repo|package|changed-packages] [--format table|csv|json|sarif|pr-comment|cyclonedx-json] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell] [--cache=true|false] [--cache-path PATH] [--cache-readonly] [--runtime-profile node-import|node-require|browser-import|browser-require] [--baseline PATH] [--baseline-store DIR] [--baseline-key KEY] [--save-baseline] [--baseline-label LABEL] [--runtime-trace PATH] [--runtime-test-command CMD] [--advisory-source PATH] [--config PATH] [--include GLOBS] [--exclude GLOBS] [--lockfile-drift-policy off|warn|fail] [--license-deny SPDXS] [--license-fail-on-deny] [--license-provenance-registry] [--notify-on always|breach|regression|improvement] [--notify-slack URL] [--notify-teams URL] [--enable-feature NAME] [--disable-feature NAME] [--fail-on-increase PERCENT]
-  lopper dashboard --repos PATH1,PATH2 [--format json|csv|html] [--top N] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell] [--output PATH] [--baseline-store DIR] [--baseline-key KEY] [--baseline-label LABEL] [--save-baseline] [--enable-feature NAME] [--disable-feature NAME]
-  lopper dashboard --config lopper-org.yml [--format json|csv|html] [--top N] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell] [--output PATH] [--baseline-store DIR] [--baseline-key KEY] [--baseline-label LABEL] [--save-baseline] [--enable-feature NAME] [--disable-feature NAME]
+  lopper dashboard --repos PATH1,PATH2 [--format json|csv|html] [--top N] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell] [--scope-mode repo|package|changed-packages] [--include GLOBS] [--exclude GLOBS] [--runtime-profile PROFILE] [--runtime-trace PATH] [--cache=true|false] [--cache-path PATH] [--cache-readonly] [--notify-on always|regression|improvement] [--notify-slack URL] [--notify-teams URL] [--output PATH] [--baseline-store DIR] [--baseline-key KEY] [--baseline-label LABEL] [--save-baseline] [--enable-feature NAME] [--disable-feature NAME]
+  lopper dashboard --config lopper-org.yml [--format json|csv|html] [--top N] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell] [--scope-mode repo|package|changed-packages] [--include GLOBS] [--exclude GLOBS] [--runtime-profile PROFILE] [--runtime-trace PATH] [--cache=true|false] [--cache-path PATH] [--cache-readonly] [--notify-on always|regression|improvement] [--notify-slack URL] [--notify-teams URL] [--output PATH] [--baseline-store DIR] [--baseline-key KEY] [--baseline-label LABEL] [--save-baseline] [--enable-feature NAME] [--disable-feature NAME]
   lopper baseline list [--store DIR] [--format table|json] [--limit N]
   lopper baseline show KEY [--store DIR] [--format table|json]
+  lopper advisory sync osv --cache-path PATH [--source-url URL] [--output PATH] [--enable-feature advisory-osv-sync-preview] [--disable-feature NAME]
+  lopper advisory status --cache-path PATH [--output PATH] [--enable-feature advisory-osv-sync-preview] [--disable-feature NAME]
+  lopper pr-review --base SHA --head SHA [--repo PATH] [--format markdown|json] [--language auto|all|js-ts|python|cpp|jvm|kotlin-android|go|php|ruby|rust|dotnet|elixir|swift|dart|powershell] [--top N] [--scope-mode repo|package|changed-packages] [--advisory-source PATH] [--license-deny SPDXS] [--material-waste-bytes N] [--max-rows N] [--fail-on-regression] [--enable-feature dependency-surface-pr-review-preview]
   lopper features [--format table|json] [--channel dev|rolling|release] [--release VERSION]
   lopper profile apply strict|balanced|noise-reduction [--output PATH] [--force] [--enable-feature threshold-profiles]
   lopper mcp
@@ -58,7 +65,13 @@ Options:
                              uv run python3 -m unittest; uv run -- python -m unittest;
                              uv run -- python3 -m unittest (runner arguments may follow each form)
   --advisory-source PATH     Local vulnerability advisory source (preview-gated by reachability-vulnerability-prioritization-preview)
+  --source-url URL           OSV snapshot URL for advisory sync
   --repos PATH1,PATH2        Comma-separated repo paths for org dashboard input
+  --base SHA                 Full immutable base commit SHA for pr-review
+  --head SHA                 Full immutable head commit SHA for pr-review
+  --material-waste-bytes N   Estimated unused byte increase required for a material PR regression (default: 1024)
+  --max-rows N               Maximum Markdown rows per pr-review section (default: 20)
+  --fail-on-regression       Exit non-zero when pr-review finds new regression rows
   --baseline-store DIR       Directory for immutable keyed dashboard baseline snapshots
   --baseline-key KEY         Baseline snapshot key for dashboard comparison
   --baseline-label LABEL     Label key to use when saving dashboard baselines
@@ -71,7 +84,7 @@ Options:
   --apply-codemod            Apply deterministic patch previews for safe remediation suggestions
   --apply-codemod-confirm    Required confirmation flag for --apply-codemod
   --allow-dirty              Allow --apply-codemod to run in a dirty git worktree
-  --config PATH              Config file path (default: repo .lopper.yml/.lopper.yaml/lopper.json)
+  --config PATH              Config file path for analyse, pr-review, and tui (relative to repo; default: .lopper.yml/.lopper.yaml/lopper.json)
   --enable-feature NAME      Feature flag name or code to enable (repeatable, comma-separated)
   --disable-feature NAME     Feature flag name or code to disable (repeatable, comma-separated)
   --output PATH, -o PATH     Write command output to file instead of stdout
@@ -82,7 +95,7 @@ Options:
   --license-fail-on-deny      Fail when denied licenses are detected
   --license-provenance-registry
                               Opt in to registry provenance heuristics for JS/TS dependencies
-  --notify-on MODE            Notify on always|breach|regression|improvement (CLI > env > config > defaults)
+  --notify-on MODE            Notify on always|regression|improvement (analyse also supports breach)
   --notify-slack URL          Slack webhook URL (trusted CLI or env only; CLI > env)
   --notify-teams URL          Teams webhook URL (trusted CLI or env only; CLI > env)
   --threshold-fail-on-increase N
@@ -101,6 +114,7 @@ Options:
   --snapshot PATH            Write a non-interactive TUI snapshot to file
   --filter TEXT              Filter dependency names (TUI)
   --sort name|waste          Sort TUI output (default: waste)
+  --ui-preference CHOICE    Remember stave or legacy, or ask again (interactive TUI only)
   --page-size N              TUI page size (default: 10)
   --baseline PATH            Baseline report (JSON) for TUI comparison
   --baseline-store DIR       Directory for immutable keyed TUI baseline snapshots

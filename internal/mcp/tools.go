@@ -262,7 +262,7 @@ func (s *Server) runAnalysisTool(ctx context.Context, rawArgs json.RawMessage, k
 			return analysisErrorResult(err)
 		}
 		report.AnnotateVulnerabilities(&reportData, advisories)
-		reportData.Summary = report.ComputeSummary(reportData.Dependencies)
+		report.FinalizeDerivedState(&reportData)
 	}
 	decorateReport(&reportData, resolved.thresholds, resolved.policySources, resolved.policyTrace, resolved.advisorySourcePath)
 	if resolved.baselinePath != "" {
@@ -292,42 +292,26 @@ func (s *Server) resolveAnalysisRequest(ctx context.Context, args analysisToolAr
 		return resolvedToolRequest{}, err
 	}
 
-	scopeMode, err := parseScopeMode(args.ScopeMode)
+	prepared, err := s.resolveAnalysisOptions(repoPath, dependency, topN, args)
 	if err != nil {
 		return resolvedToolRequest{}, err
 	}
-	loadResult, thresholdsValue, policySources, policyTrace, err := resolveThresholds(repoPath, args)
-	if err != nil {
-		return resolvedToolRequest{}, err
-	}
-	features, err := s.resolveFeatures(loadResult.Features, args.EnableFeatures, args.DisableFeatures)
-	if err != nil {
-		return resolvedToolRequest{}, err
-	}
-	analysisReq := newAnalysisRequest(args, analysisRequestContext{
-		repoPath:   repoPath,
-		dependency: dependency,
-		topN:       topN,
-		scopeMode:  scopeMode,
-		loadResult: loadResult,
-		thresholds: thresholdsValue,
-		featureSet: features,
-	})
+	analysisReq := newAnalysisRequest(args, prepared)
 
 	baselinePath, baselineKey, currentKey, err := resolveBaselineComparison(repoPath, args)
 	if err != nil {
 		return resolvedToolRequest{}, err
 	}
-	advisorySourcePath, advisorySourceRoot := resolveAdvisorySource(loadResult, args)
-	if err := validateAnalysisVulnerabilityFeature(features, thresholdsValue, advisorySourcePath); err != nil {
+	advisorySourcePath, advisorySourceRoot := resolveAdvisorySource(prepared.loadResult, args)
+	if err := validateAnalysisVulnerabilityFeature(prepared.featureSet, prepared.thresholds, advisorySourcePath); err != nil {
 		return resolvedToolRequest{}, err
 	}
 	return resolvedToolRequest{
 		analysisRequest:    analysisReq,
 		repoPath:           repoPath,
-		thresholds:         thresholdsValue,
-		policySources:      policySources,
-		policyTrace:        policyTrace,
+		thresholds:         prepared.thresholds,
+		policySources:      prepared.policySources,
+		policyTrace:        prepared.policyTrace,
 		advisorySourcePath: advisorySourcePath,
 		advisorySourceRoot: advisorySourceRoot,
 		baselinePath:       baselinePath,
@@ -336,14 +320,56 @@ func (s *Server) resolveAnalysisRequest(ctx context.Context, args analysisToolAr
 	}, ctx.Err()
 }
 
+// analysisRequestContext contains only preparation shared by read and mutation
+// endpoints. Target validation, cache policy and cancellation stay at the caller.
 type analysisRequestContext struct {
-	repoPath   string
-	dependency string
-	topN       int
-	scopeMode  string
-	loadResult thresholds.LoadResult
-	thresholds thresholds.Values
-	featureSet featureflags.Set
+	repoPath         string
+	dependency       string
+	topN             int
+	scopeMode        string
+	loadResult       thresholds.LoadResult
+	thresholds       thresholds.Values
+	featureSet       featureflags.Set
+	policySources    []string
+	policyTrace      []report.PolicyMergeTrace
+	language         string
+	configPath       string
+	runtimeProfile   string
+	runtimeTracePath string
+	includePatterns  []string
+	excludePatterns  []string
+}
+
+func (s *Server) resolveAnalysisOptions(repoPath, dependency string, topN int, args analysisToolArguments) (analysisRequestContext, error) {
+	scopeMode, err := parseScopeMode(args.ScopeMode)
+	if err != nil {
+		return analysisRequestContext{}, err
+	}
+	loadResult, values, sources, trace, err := resolveThresholds(repoPath, args)
+	if err != nil {
+		return analysisRequestContext{}, err
+	}
+	features, err := s.resolveFeatures(loadResult.Features, args.EnableFeatures, args.DisableFeatures)
+	if err != nil {
+		return analysisRequestContext{}, err
+	}
+	return analysisRequestContext{
+		repoPath:         repoPath,
+		dependency:       dependency,
+		topN:             topN,
+		scopeMode:        scopeMode,
+		loadResult:       loadResult,
+		thresholds:       values,
+		featureSet:       features,
+		policySources:    sources,
+		policyTrace:      trace,
+		language:         languageOrDefault(args.Language),
+		configPath:       strings.TrimSpace(loadResult.ConfigPath),
+		runtimeProfile:   runtimeProfileOrDefault(args.RuntimeProfile),
+		runtimeTracePath: strings.TrimSpace(args.RuntimeTracePath),
+		includePatterns:  mergeStringOptions(loadResult.Scope.Include, args.Include),
+		excludePatterns:  mergeStringOptions(loadResult.Scope.Exclude, args.Exclude),
+	}, nil
 }
 
 func resolveAnalysisTarget(args analysisToolArguments, kind analysisToolKind) (string, int, error) {
@@ -380,7 +406,7 @@ func hasBaselineInput(args analysisToolArguments) bool {
 }
 
 func newAnalysisRequest(args analysisToolArguments, req analysisRequestContext) analysis.Request {
-	runtimeTracePath := strings.TrimSpace(args.RuntimeTracePath)
+	runtimeTracePath := req.runtimeTracePath
 	lowConfidence := req.thresholds.LowConfidenceWarningPercent
 	minUsage := req.thresholds.MinUsagePercentForRecommendations
 	weights := thresholds.RemovalCandidateWeights(req.thresholds)
@@ -390,13 +416,13 @@ func newAnalysisRequest(args analysisToolArguments, req analysisRequestContext) 
 		Dependency:                        req.dependency,
 		TopN:                              req.topN,
 		ScopeMode:                         req.scopeMode,
-		Language:                          languageOrDefault(args.Language),
-		ConfigPath:                        strings.TrimSpace(req.loadResult.ConfigPath),
-		RuntimeProfile:                    runtimeProfileOrDefault(args.RuntimeProfile),
+		Language:                          req.language,
+		ConfigPath:                        req.configPath,
+		RuntimeProfile:                    req.runtimeProfile,
 		RuntimeTracePath:                  runtimeTracePath,
 		RuntimeTracePathExplicit:          runtimeTracePath != "",
-		IncludePatterns:                   mergeStringOptions(req.loadResult.Scope.Include, args.Include),
-		ExcludePatterns:                   mergeStringOptions(req.loadResult.Scope.Exclude, args.Exclude),
+		IncludePatterns:                   req.includePatterns,
+		ExcludePatterns:                   req.excludePatterns,
 		Features:                          req.featureSet,
 		LowConfidenceWarningPercent:       &lowConfidence,
 		MinUsagePercentForRecommendations: &minUsage,
@@ -619,7 +645,7 @@ func (s *Server) languageMetadata() []languageMetadata {
 	return items
 }
 
-func (s *Server) resolveFeatures(config thresholds.FeatureConfig, enable []string, disable []string) (featureflags.Set, error) {
+func (s *Server) resolveFeatures(config thresholds.FeatureConfig, enable, disable []string) (featureflags.Set, error) {
 	registry := s.featureRegistry
 	if registry == nil {
 		if err := featureflags.ValidateDefaultRegistry(); err != nil {
@@ -669,6 +695,8 @@ func resolveThresholds(repoPath string, args analysisToolArguments) (thresholds.
 		LicenseIncludeRegistryProvenance:  args.LicenseProvenanceRegistry,
 		ReachableVulnerabilityPriority:    args.ReachableVulnerabilityPriority,
 	}
+	// Capture argument presence before validation normalizes the deny list.
+	updates := overrides.PolicyTrace("mcp")
 	if err := overrides.Validate(); err != nil {
 		return thresholds.LoadResult{}, thresholds.Values{}, nil, nil, err
 	}
@@ -676,99 +704,11 @@ func resolveThresholds(repoPath string, args analysisToolArguments) (thresholds.
 	if err := resolved.Validate(); err != nil {
 		return thresholds.LoadResult{}, thresholds.Values{}, nil, nil, err
 	}
-	policySources := append([]string{}, loadResult.PolicySources...)
-	policyTrace := append([]report.PolicyMergeTrace{}, loadResult.PolicyTrace...)
-	if hasMCPPolicyOverrides(args) {
-		policySources = prependPolicySource("mcp", policySources)
-		policyTrace = mergeMCPPolicyTrace(policyTrace, args)
-	}
-	return loadResult, resolved, policySources, policyTrace, nil
-}
-
-func hasMCPPolicyOverrides(args analysisToolArguments) bool {
-	return args.LowConfidenceWarningPercent != nil ||
-		args.MinUsagePercentForRecommendations != nil ||
-		args.MaxUncertainImportCount != nil ||
-		args.ScoreWeightUsage != nil ||
-		args.ScoreWeightImpact != nil ||
-		args.ScoreWeightConfidence != nil ||
-		len(args.LicenseDeny) > 0 ||
-		args.LicenseFailOnDeny != nil ||
-		args.LicenseProvenanceRegistry != nil ||
-		args.ReachableVulnerabilityPriority != nil ||
-		strings.TrimSpace(args.AdvisorySourcePath) != ""
-}
-
-func prependPolicySource(source string, sources []string) []string {
-	out := []string{source}
-	seen := map[string]struct{}{source: {}}
-	for _, item := range sources {
-		if _, ok := seen[item]; ok {
-			continue
-		}
-		seen[item] = struct{}{}
-		out = append(out, item)
-	}
-	return out
-}
-
-func mergeMCPPolicyTrace(trace []report.PolicyMergeTrace, args analysisToolArguments) []report.PolicyMergeTrace {
-	updates := mcpPolicyTrace(args)
-	if len(updates) == 0 {
-		return append([]report.PolicyMergeTrace{}, trace...)
-	}
-	out := append([]report.PolicyMergeTrace{}, trace...)
-	index := make(map[string]int, len(out))
-	for i, item := range out {
-		index[item.Field] = i
-	}
-	for _, item := range updates {
-		if existing, ok := index[item.Field]; ok {
-			out[existing].Source = item.Source
-			continue
-		}
-		index[item.Field] = len(out)
-		out = append(out, item)
-	}
-	return out
-}
-
-func mcpPolicyTrace(args analysisToolArguments) []report.PolicyMergeTrace {
-	trace := make([]report.PolicyMergeTrace, 0, 9)
-	if args.LowConfidenceWarningPercent != nil {
-		trace = append(trace, report.PolicyMergeTrace{Field: "thresholds.low_confidence_warning_percent", Source: "mcp"})
-	}
-	if args.MinUsagePercentForRecommendations != nil {
-		trace = append(trace, report.PolicyMergeTrace{Field: "thresholds.min_usage_percent_for_recommendations", Source: "mcp"})
-	}
-	if args.MaxUncertainImportCount != nil {
-		trace = append(trace, report.PolicyMergeTrace{Field: "thresholds.max_uncertain_import_count", Source: "mcp"})
-	}
-	if args.ReachableVulnerabilityPriority != nil {
-		trace = append(trace, report.PolicyMergeTrace{Field: "thresholds.reachable_vulnerability_priority", Source: "mcp"})
-	}
-	if args.ScoreWeightUsage != nil {
-		trace = append(trace, report.PolicyMergeTrace{Field: "removal_candidate_weights.usage", Source: "mcp"})
-	}
-	if args.ScoreWeightImpact != nil {
-		trace = append(trace, report.PolicyMergeTrace{Field: "removal_candidate_weights.impact", Source: "mcp"})
-	}
-	if args.ScoreWeightConfidence != nil {
-		trace = append(trace, report.PolicyMergeTrace{Field: "removal_candidate_weights.confidence", Source: "mcp"})
-	}
-	if len(args.LicenseDeny) > 0 {
-		trace = append(trace, report.PolicyMergeTrace{Field: "license.deny", Source: "mcp"})
-	}
-	if args.LicenseFailOnDeny != nil {
-		trace = append(trace, report.PolicyMergeTrace{Field: "license.fail_on_deny", Source: "mcp"})
-	}
-	if args.LicenseProvenanceRegistry != nil {
-		trace = append(trace, report.PolicyMergeTrace{Field: "license.include_registry_provenance", Source: "mcp"})
-	}
 	if strings.TrimSpace(args.AdvisorySourcePath) != "" {
-		trace = append(trace, report.PolicyMergeTrace{Field: "advisories.source", Source: "mcp"})
+		updates = append(updates, report.PolicyMergeTrace{Field: "advisories.source", Source: "mcp"})
 	}
-	return trace
+	policySources, policyTrace := loadResult.PolicyProvenance("mcp", updates)
+	return loadResult, resolved, policySources, policyTrace, nil
 }
 
 func resolveAdvisorySource(loadResult thresholds.LoadResult, args analysisToolArguments) (string, string) {

@@ -2,6 +2,241 @@
 
 Unreleased feature-flag migration guidance is maintained in the [v2 stable alias migration](docs/feature-flags.md#v2-stable-alias-migration) documentation so generated release entries remain chronological.
 
+## [1.8.13](https://github.com/ben-ranford/lopper/compare/v1.8.12...v1.8.13) (2026-12-02)
+
+
+### Code Refactoring
+
+* **quality:** clear Sonar findings blocking stable publication ([#1999](https://github.com/ben-ranford/lopper/issues/1999)) ([dc0f849](https://github.com/ben-ranford/lopper/commit/dc0f849262d65dfdb2023f3f011d49753399f135))
+
+## [1.8.12](https://github.com/ben-ranford/lopper/compare/v1.8.11...v1.8.12) (2026-12-02)
+
+
+### Bug Fixes
+
+* **advisory:** reject trailing JSON after local advisory data ([#1942](https://github.com/ben-ranford/lopper/issues/1942)) ([1ebc484](https://github.com/ben-ranford/lopper/commit/1ebc484cc2ec3129dbc51dea9c556027a501c649))
+* **ci:** give native Windows cleanup time to scan open SMB files ([#1936](https://github.com/ben-ranford/lopper/issues/1936)) ([0ac7746](https://github.com/ben-ranford/lopper/commit/0ac77461ce1ac367d8cc4f65c6edaec7dd326cd2))
+* **ci:** preserve native Windows fixture setup errors ([#1992](https://github.com/ben-ranford/lopper/issues/1992)) ([df17816](https://github.com/ben-ranford/lopper/commit/df178161841bec17f2acb0589adff7c1b397821e))
+* **ci:** recognize fork runs without PR associations ([#1971](https://github.com/ben-ranford/lopper/issues/1971)) ([78b49fd](https://github.com/ben-ranford/lopper/commit/78b49fd2ae2f48e35eff10e305902fc182c33e38))
+* **ci:** select an NTFS working directory for the Windows fixture ([#1995](https://github.com/ben-ranford/lopper/issues/1995)) ([c45acab](https://github.com/ben-ranford/lopper/commit/c45acab67dd2c425b8422c81f9fa3e7b805b8728))
+* **ci:** verify late SonarQube suites for public forks ([#1975](https://github.com/ben-ranford/lopper/issues/1975)) ([5af5c40](https://github.com/ben-ranford/lopper/commit/5af5c40bddcbfe88bed92abd60c483db86cbb98d))
+* **cpp:** preserve quoted compile command paths ([#1953](https://github.com/ben-ranford/lopper/issues/1953)) ([4ffc6ad](https://github.com/ben-ranford/lopper/commit/4ffc6ad51270eb7ed508b8e180c27dcfb9563faa))
+* **dart:** accept conditional import and export clauses ([#1932](https://github.com/ben-ranford/lopper/issues/1932)) ([6c8d319](https://github.com/ben-ranford/lopper/commit/6c8d3190a24fd42475e0918f63f06cac9cad5d5e))
+* **deps:** update dependency tar to v7.5.24 ([#1984](https://github.com/ben-ranford/lopper/issues/1984)) ([6cc6cb6](https://github.com/ben-ranford/lopper/commit/6cc6cb60427b0bb7370eca3d4cd0311006fefa23))
+* **imports:** preserve block markers inside quoted literals ([#1946](https://github.com/ben-ranford/lopper/issues/1946)) ([e715d42](https://github.com/ben-ranford/lopper/commit/e715d4265ca6036d08748054ed8a72a4af181d7b))
+* **js:** bound dynamic-import callee text ([#1933](https://github.com/ben-ranford/lopper/issues/1933)) ([404878d](https://github.com/ben-ranford/lopper/commit/404878d48e566edd15488e49fc01956e12f387d0))
+* **js:** bound license discovery and reads ([#1944](https://github.com/ben-ranford/lopper/issues/1944)) ([3986272](https://github.com/ben-ranford/lopper/commit/3986272ea5f7b22e8267bf53cb79d9e18a89551b))
+* **js:** bound re-export attribution work ([#1934](https://github.com/ben-ranford/lopper/issues/1934)) ([366b30b](https://github.com/ben-ranford/lopper/commit/366b30b9d96257269f8bcf848d22b107e35a2ff6))
+* **js:** confine workspace package discovery to repository roots ([#1939](https://github.com/ben-ranford/lopper/issues/1939)) ([9360329](https://github.com/ben-ranford/lopper/commit/93603291ebc666fa890fb9d897dcd5e68bbc916f))
+* **js:** count named imports accessed as objects ([#1947](https://github.com/ben-ranford/lopper/issues/1947)) ([935c9e0](https://github.com/ben-ranford/lopper/commit/935c9e034d94a5d7101db963d24ce9b655100787))
+* **js:** count static destructuring of named imports ([#1949](https://github.com/ben-ranford/lopper/issues/1949)) ([f9882a9](https://github.com/ben-ranford/lopper/commit/f9882a9694077649351b67c26de0ccddcc2af3a3))
+* **js:** dedupe re-export cycle warnings across dependencies ([#1935](https://github.com/ben-ranford/lopper/issues/1935)) ([b44eaad](https://github.com/ben-ranford/lopper/commit/b44eaad066b841fdb8512c4aeb4a8dde4bf3e24f))
+* **js:** keep unresolved imports alongside resolved copies ([#1943](https://github.com/ben-ranford/lopper/issues/1943)) ([7499fb3](https://github.com/ben-ranford/lopper/commit/7499fb32f31cf07edaa023eae7ac9f309c3e71a5))
+* **js:** match exact Node builtin specifiers ([#1950](https://github.com/ben-ranford/lopper/issues/1950)) ([7517357](https://github.com/ben-ranford/lopper/commit/7517357764e0245e92d3be35a9fbe1061212c840))
+* **rust:** bound Cargo workspace member discovery ([#1938](https://github.com/ben-ranford/lopper/issues/1938)) ([4d68336](https://github.com/ben-ranford/lopper/commit/4d68336787bae67c34c998c106ed1e33865b692a))
+* **rust:** bound nested use declaration expansion ([#1952](https://github.com/ben-ranford/lopper/issues/1952)) ([838de74](https://github.com/ben-ranford/lopper/commit/838de74bab7fbb25b726486b2d48c97af3c3efc0))
+* **rust:** bound use statement scanning ([#1948](https://github.com/ben-ranford/lopper/issues/1948)) ([bf1854c](https://github.com/ben-ranford/lopper/commit/bf1854ca0330b1f04cc5a962ea6a64217596653f))
+* **rust:** cap source scan roots before collapse ([#1940](https://github.com/ben-ranford/lopper/issues/1940)) ([941a1d2](https://github.com/ben-ranford/lopper/commit/941a1d2a2c005f0624522ea6bc43b421a1ffca55))
+* **rust:** withhold removal advice when usage is incomplete ([#1969](https://github.com/ben-ranford/lopper/issues/1969)) ([e39ae79](https://github.com/ben-ranford/lopper/commit/e39ae790335e94bfd02d1b5e6242df391de35431))
+* **sarif:** preserve UNC server and share in file URIs ([#1951](https://github.com/ben-ranford/lopper/issues/1951)) ([9523528](https://github.com/ben-ranford/lopper/commit/952352891fa20f0ed58c89ad3a8c5cada47a0fd7))
+* **swift:** bound CocoaPods catalog reads ([#1941](https://github.com/ben-ranford/lopper/issues/1941)) ([80d340a](https://github.com/ben-ranford/lopper/commit/80d340aedca343c879aae591625e049a7e2df482))
+* **swift:** bound SwiftPM catalog inputs ([#1945](https://github.com/ben-ranford/lopper/issues/1945)) ([bfee686](https://github.com/ben-ranford/lopper/commit/bfee686250bfadc7a2bea6a37034a8310dffc5ac))
+* **swift:** recognize access-level imports ([#1937](https://github.com/ben-ranford/lopper/issues/1937)) ([1a72213](https://github.com/ben-ranford/lopper/commit/1a72213201a08acf456e8ce92263b272173752b3))
+
+
+### Code Refactoring
+
+* **identity:** centralize package URL construction ([#1956](https://github.com/ben-ranford/lopper/issues/1956)) ([d2308f7](https://github.com/ben-ranford/lopper/commit/d2308f7bf84ad9342e50297b462513c1585b257a))
+* **report:** centralize derived report finalization ([#1954](https://github.com/ben-ranford/lopper/issues/1954)) ([d123b10](https://github.com/ben-ranford/lopper/commit/d123b10510cd3ad9ef0e067fcf58be52b9884719))
+* **safeio:** require explicit parser read limits ([#1957](https://github.com/ben-ranford/lopper/issues/1957)) ([885aec3](https://github.com/ben-ranford/lopper/commit/885aec381ded7744a8b33a4a16c1d0a2d7cfb559))
+* **vscode:** centralize workspace path handling ([#1955](https://github.com/ben-ranford/lopper/issues/1955)) ([e11b5df](https://github.com/ben-ranford/lopper/commit/e11b5df937f00be70731f6e4532eac2678199542))
+
+## [1.8.11](https://github.com/ben-ranford/lopper/compare/v1.8.10...v1.8.11) (2026-11-20)
+
+
+### Bug Fixes
+
+* **ci:** remove redundant URLError handling and duplicate fixture literals ([#1931](https://github.com/ben-ranford/lopper/issues/1931)) ([223c7fd](https://github.com/ben-ranford/lopper/commit/223c7fdfd2806825c06e30864996f044197fe7ba))
+* **ci:** verify the official Go archive when the toolcache tree differs ([#1928](https://github.com/ben-ranford/lopper/issues/1928)) ([1c392df](https://github.com/ben-ranford/lopper/commit/1c392df290e92d6e8f04caa0d3819c76e80c9f24))
+
+
+### Code Refactoring
+
+* group same-type parameters and merge a nested shell if ([#1929](https://github.com/ben-ranford/lopper/issues/1929)) ([04d1aa3](https://github.com/ben-ranford/lopper/commit/04d1aa3359323efdf1147adc2753264d6c505d71))
+
+## [1.8.10](https://github.com/ben-ranford/lopper/compare/v1.8.9...v1.8.10) (2026-11-20)
+
+* Source builds require Go `1.27.4` or newer (previously `1.27.1`).
+
+
+### Bug Fixes
+
+* **action:** stream floating release responses ([#1854](https://github.com/ben-ranford/lopper/issues/1854)) ([5ec93c6](https://github.com/ben-ranford/lopper/commit/5ec93c68411f38067594c0be3ba2fb89ab2fe223))
+* **action:** support Windows runners in the first-party GitHub Action ([#1880](https://github.com/ben-ranford/lopper/issues/1880)) ([c43feb1](https://github.com/ben-ranford/lopper/commit/c43feb1f88bbe600995338674619874338260ebf))
+* **advisory:** bound cumulative snapshot metadata retention ([#1828](https://github.com/ben-ranford/lopper/issues/1828)) ([796eb3f](https://github.com/ben-ranford/lopper/commit/796eb3fab765356e434a21ecab197d2187710f00))
+* **analysis:** reuse captured Maven manifest evidence ([#1864](https://github.com/ben-ranford/lopper/issues/1864)) ([110df86](https://github.com/ben-ranford/lopper/commit/110df8610ccf4ff6d2e4150727245cefc71e8b02))
+* **ci:** accept strace 6.19 split dup2 lines ([#1910](https://github.com/ben-ranford/lopper/issues/1910)) ([0a0e12f](https://github.com/ben-ranford/lopper/commit/0a0e12f5d13825d401a5340e38f95419e7a13202))
+* **ci:** authenticate Windows floating release lookup ([#1918](https://github.com/ben-ranford/lopper/issues/1918)) ([b719cf1](https://github.com/ben-ranford/lopper/commit/b719cf1933ebe3f0abf1ee621e512fbd29f6e89c))
+* **ci:** bound a force-pushed synchronize predecessor ([#1911](https://github.com/ben-ranford/lopper/issues/1911)) ([c01c781](https://github.com/ben-ranford/lopper/commit/c01c7815132a0343237899d625f794556b1edf33))
+* **ci:** compare benchmark initialization edges accurately ([#1837](https://github.com/ben-ranford/lopper/issues/1837)) ([9e59ac3](https://github.com/ben-ranford/lopper/commit/9e59ac375f5f38f72184bdcc0d130e6ed5c4c1d5))
+* **ci:** give native Windows teardown time to finish its scans ([#1907](https://github.com/ben-ranford/lopper/issues/1907)) ([2ac39e7](https://github.com/ben-ranford/lopper/commit/2ac39e7e5a4a3b8f1e8f1ceeee17a3b02a56fc02))
+* **ci:** materialize trusted provider scripts from git blobs ([#1913](https://github.com/ben-ranford/lopper/issues/1913)) ([f73e4c3](https://github.com/ben-ranford/lopper/commit/f73e4c383601fe09b725411f9cf8baa02244dca8))
+* **ci:** pause instead of failing on queue CI audit refusals ([#1886](https://github.com/ben-ranford/lopper/issues/1886)) ([0de553b](https://github.com/ben-ranford/lopper/commit/0de553b1b022e76e744640fc39e0dbed15ea3e7c))
+* **ci:** prove regression tests on matching platforms ([#1851](https://github.com/ben-ranford/lopper/issues/1851)) ([fae1832](https://github.com/ben-ranford/lopper/commit/fae1832c103181595e2f5163bae1f3f6a5516ffb))
+* **ci:** reap failed downloads and parallelise isolated fixtures ([#1893](https://github.com/ben-ranford/lopper/issues/1893)) ([b9f409a](https://github.com/ben-ranford/lopper/commit/b9f409ac9dd52ff2e4ea6572e78ed638ead01ab8))
+* **ci:** seal the hook trace compiler before execution ([#1927](https://github.com/ben-ranford/lopper/issues/1927)) ([3e04b70](https://github.com/ben-ranford/lopper/commit/3e04b70bb50b701b0348051d9e7ac379d8858513))
+* **ci:** separate stacked gate subjects from trusted policy ([#1840](https://github.com/ben-ranford/lopper/issues/1840)) ([8cc2635](https://github.com/ben-ranford/lopper/commit/8cc2635a65e5ea12d343f7ea3e544b0c8694d2ff))
+* **cli:** preserve explicit flag terminators ([#1829](https://github.com/ben-ranford/lopper/issues/1829)) ([055ceb5](https://github.com/ben-ranford/lopper/commit/055ceb55555fd3a340bd3bbb668accd0d9d5e612))
+* **codemod:** quote patch paths to prevent header injection ([#1827](https://github.com/ben-ranford/lopper/issues/1827)) ([ac3ab58](https://github.com/ben-ranford/lopper/commit/ac3ab58ac67a924f4022a440c0299f3a1b148aae))
+* **deps:** keep VSCE test expectations aligned with Renovate ([#1846](https://github.com/ben-ranford/lopper/issues/1846)) ([a7e3a3c](https://github.com/ben-ranford/lopper/commit/a7e3a3c85ee4eb105812848e9bf14b4814ecc2cf))
+* **deps:** update Go toolchain to 1.27.4 for GO-2026-6859 ([#1906](https://github.com/ben-ranford/lopper/issues/1906)) ([8a3a014](https://github.com/ben-ranford/lopper/commit/8a3a014408a5b8ad1c8587924447a23e5125d730))
+* **dotnet:** parse F# open type targets correctly ([#1843](https://github.com/ben-ranford/lopper/issues/1843)) ([5c8d0c5](https://github.com/ben-ranford/lopper/commit/5c8d0c536db845ed89bc8a9fc45227441a15cfdf))
+* **featureflags:** validate duplicate catalog fallback entries ([#1849](https://github.com/ben-ranford/lopper/issues/1849)) ([8ef5c3b](https://github.com/ben-ranford/lopper/commit/8ef5c3bdddbb33014043f04a3649f852068da6ca))
+* **gradle:** bound discovery reads and traversal ([#1873](https://github.com/ben-ranford/lopper/issues/1873)) ([5caeab3](https://github.com/ben-ranford/lopper/commit/5caeab34ab90e278ad371cfb1e76f26fb11a257e))
+* **hooks:** stop a blocked preflight reader when the watchdog expires ([#1917](https://github.com/ben-ranford/lopper/issues/1917)) ([024ffe4](https://github.com/ben-ranford/lopper/commit/024ffe404aa4a46716bc4580d27b5802d0a3e501))
+* **mcp:** reject trailing data in JSON-RPC frames ([#1826](https://github.com/ben-ranford/lopper/issues/1826)) ([e3e67e4](https://github.com/ben-ranford/lopper/commit/e3e67e4116103384587324a3a8ef270f8d286270))
+* **renovate:** restore explicit reviewed preset policy ([#1874](https://github.com/ben-ranford/lopper/issues/1874)) ([19f4992](https://github.com/ben-ranford/lopper/commit/19f49922da1891648bd0079f51273c2217e045c3))
+* **report:** preserve filename semantics in SARIF locations ([#1836](https://github.com/ben-ranford/lopper/issues/1836)) ([35ae16d](https://github.com/ben-ranford/lopper/commit/35ae16d8c9d326c42950df43c572f927b157e2a9))
+* **report:** stabilize duplicate dependency ordering in CSV and SPDX ([#1842](https://github.com/ben-ranford/lopper/issues/1842)) ([27eee41](https://github.com/ben-ranford/lopper/commit/27eee41dd7f4102829ea5d7b5c2de03b5fe628de))
+* **scripts:** diagnose empty action-pinning fixture output ([#1853](https://github.com/ben-ranford/lopper/issues/1853)) ([dea91af](https://github.com/ben-ranford/lopper/commit/dea91af8349b233647e109e9015f87e297b4aa09))
+* **ui:** preserve command feedback during summary refresh ([#1856](https://github.com/ben-ranford/lopper/issues/1856)) ([f5e79db](https://github.com/ben-ranford/lopper/commit/f5e79db7a33d053a868ba1fe211268c125d6f132))
+* **ui:** prevent dependency option injection in codemod hints ([#1841](https://github.com/ben-ranford/lopper/issues/1841)) ([a4e0821](https://github.com/ben-ranford/lopper/commit/a4e08216b11aaf660079f49ea762d56efcf5d6db))
+* **ui:** prevent overflow in summary pagination ([#1848](https://github.com/ben-ranford/lopper/issues/1848)) ([c07e78e](https://github.com/ben-ranford/lopper/commit/c07e78e1172f4437b9c5fc16f732025dd7c921fd))
+* **ui:** reject uncancellable terminal input before raw mode ([#1877](https://github.com/ben-ranford/lopper/issues/1877)) ([a0713fc](https://github.com/ben-ranford/lopper/commit/a0713fcb5685497151a7d1b22f19afde17255c9c))
+* **vscode:** bound Gradle reads during Android inference ([#1839](https://github.com/ben-ranford/lopper/issues/1839)) ([9d5628e](https://github.com/ben-ranford/lopper/commit/9d5628e0a5e13fc0a6a3cc93681434c416aa9545))
+
+
+### Performance Improvements
+
+* **ci:** parallelise isolated fixtures and wait for lint lock ([#1845](https://github.com/ben-ranford/lopper/issues/1845)) ([a2fc9d3](https://github.com/ben-ranford/lopper/commit/a2fc9d3ed8536c3fd91389f6ecfe1c810b5c598f))
+* **ci:** reuse coverage and parallelise benchmark fixtures ([#1892](https://github.com/ben-ranford/lopper/issues/1892)) ([7cea7ab](https://github.com/ben-ranford/lopper/commit/7cea7ab565d63950ef0660d7e1b112882bc83471))
+
+
+### Documentation
+
+* **readme:** state what Lopper scans and what follows v1.8.10 ([#1919](https://github.com/ben-ranford/lopper/issues/1919)) ([e303394](https://github.com/ben-ranford/lopper/commit/e303394bf8ce232123ac02c2ee6d1b9271d64ac8))
+
+
+### Code Refactoring
+
+* **app:** centralise Git changed-file collection and NUL parsing ([#1862](https://github.com/ben-ranford/lopper/issues/1862)) ([6172d80](https://github.com/ben-ranford/lopper/commit/6172d8080e486944e20835de19d32c4672c6887d))
+* **jvm:** adopt shared pinned repository traversal ([#1875](https://github.com/ben-ranford/lopper/issues/1875)) ([d122ac5](https://github.com/ben-ranford/lopper/commit/d122ac511c04f62e212045e56dd9456771f5a44b))
+* **jvm:** share bounded Maven POM parsing ([#1850](https://github.com/ben-ranford/lopper/issues/1850)) ([cbc13c2](https://github.com/ben-ranford/lopper/commit/cbc13c2409750c691df9fb0ee902b3634ce01a8e))
+
+## [1.8.9](https://github.com/ben-ranford/lopper/compare/v1.8.8...v1.8.9) (2026-10-05)
+
+
+### Bug Fixes
+
+* **automation:** parse workflow YAML safely ([#1677](https://github.com/ben-ranford/lopper/issues/1677)) ([2c02203](https://github.com/ben-ranford/lopper/commit/2c0220327c07fb1eb594570fbb2de0e4d06a3bd6))
+* **ci:** bind suppression evidence to trusted snapshots ([#1770](https://github.com/ben-ranford/lopper/issues/1770)) ([036a41a](https://github.com/ben-ranford/lopper/commit/036a41aa9e5c5f56a4033dd3250997f8dc972c98))
+* **ci:** defer pending CI without blocking queue recovery ([#1817](https://github.com/ben-ranford/lopper/issues/1817)) ([68513d4](https://github.com/ben-ranford/lopper/commit/68513d402a8439c9853bbd6fab1072fb7ffb494a))
+* **ci:** fail closed on incomplete duplication analysis ([#1726](https://github.com/ben-ranford/lopper/issues/1726)) ([cecdfa5](https://github.com/ben-ranford/lopper/commit/cecdfa5664c3aa74ec64dcdfbba5bb03acdaf7ad))
+* **ci:** fold suppression verification into CI and harden Stave shutdown ([#1760](https://github.com/ben-ranford/lopper/issues/1760)) ([4bbdbbf](https://github.com/ben-ranford/lopper/commit/4bbdbbf6dcb0ed5c0b942b6fc400dc20f956eca9))
+* **ci:** preserve suppression check executable mode ([036a41a](https://github.com/ben-ranford/lopper/commit/036a41aa9e5c5f56a4033dd3250997f8dc972c98))
+* **ci:** recover queue checks across failed attempts ([#1819](https://github.com/ben-ranford/lopper/issues/1819)) ([dc54678](https://github.com/ben-ranford/lopper/commit/dc546787f42904a400ae017752d92d1a321c298a))
+* **ci:** resolve main SonarCloud findings ([#1728](https://github.com/ben-ranford/lopper/issues/1728)) ([cc64e61](https://github.com/ben-ranford/lopper/commit/cc64e610b973faaafbb0b2ce19e71167326019d7))
+* **ci:** validate queue evidence and remove subprocess exclusions ([#1814](https://github.com/ben-ranford/lopper/issues/1814)) ([493ec73](https://github.com/ben-ranford/lopper/commit/493ec732de7924d6f2645a8c5fdf666ff0382457))
+* **deps:** update github.com/charmbracelet/ultraviolet digest to 4e49372 ([#1714](https://github.com/ben-ranford/lopper/issues/1714)) ([752335a](https://github.com/ben-ranford/lopper/commit/752335abe682b8403780fedf53f8da71aff3be5d))
+* **deps:** update github.com/charmbracelet/ultraviolet digest to 666ce5e ([#1761](https://github.com/ben-ranford/lopper/issues/1761)) ([fa6af33](https://github.com/ben-ranford/lopper/commit/fa6af33f25a169241da845809928290b1efad5ac))
+* **deps:** update module charm.land/bubbletea/v2 to v2.0.10 ([#1729](https://github.com/ben-ranford/lopper/issues/1729)) ([a51e8ff](https://github.com/ben-ranford/lopper/commit/a51e8ffd5fd8316af0511f06a39a1014fcd75546))
+* **features:** honor layered configuration in CLI and TUI ([#1723](https://github.com/ben-ranford/lopper/issues/1723)) ([a5b85c5](https://github.com/ben-ranford/lopper/commit/a5b85c5b2a11d7043eebe305dcdd529b5bbccc5e))
+* **hooks:** clean interrupted preflight allocation ([#1822](https://github.com/ben-ranford/lopper/issues/1822)) ([325096d](https://github.com/ben-ranford/lopper/commit/325096d7b408ccfa2af640ded24f2c8342d247eb))
+* **hooks:** constrain tool trust across worktrees ([#1686](https://github.com/ben-ranford/lopper/issues/1686)) ([da43e5a](https://github.com/ben-ranford/lopper/commit/da43e5a593ab340186d71177a360ccd194928903))
+* **hooks:** isolate anchor cleanup from Git diagnostics ([#1824](https://github.com/ben-ranford/lopper/issues/1824)) ([c33c79b](https://github.com/ben-ranford/lopper/commit/c33c79b5add8107f0a575ae3fb4647b3dc39d0b3))
+* **hooks:** retain cleanup watchdog and improve Windows diagnostics ([#1815](https://github.com/ben-ranford/lopper/issues/1815)) ([c20d8a3](https://github.com/ben-ranford/lopper/commit/c20d8a3b6852bd54f1a8c9a2299fd959451350f6))
+* **php:** make class context complexity guard deterministic ([#1722](https://github.com/ben-ranford/lopper/issues/1722)) ([c046bb9](https://github.com/ben-ranford/lopper/commit/c046bb905f60098a0420c15457603379e7e69ab9))
+* **php:** replace timing guard with deterministic context progress check ([c046bb9](https://github.com/ben-ranford/lopper/commit/c046bb905f60098a0420c15457603379e7e69ab9))
+* **python:** retain bounded deferred identity evidence ([#1812](https://github.com/ben-ranford/lopper/issues/1812)) ([37665ff](https://github.com/ben-ranford/lopper/commit/37665ffb5457991abd31be88ac00b914bc451d12))
+* **queue:** update stale branches before identity audit ([#1735](https://github.com/ben-ranford/lopper/issues/1735)) ([dfe361e](https://github.com/ben-ranford/lopper/commit/dfe361e6465d672b53e6b4d631993a5e3c1c8329))
+* **release:** gate stable publication on exact source ([#1679](https://github.com/ben-ranford/lopper/issues/1679)) ([948be77](https://github.com/ben-ranford/lopper/commit/948be772aa0564c53c00d64baaa72ac979daf5e8))
+* **release:** integrate v1.8.9 scanner, hook, and UI fixes ([#1807](https://github.com/ben-ranford/lopper/issues/1807)) ([1aa762a](https://github.com/ben-ranford/lopper/commit/1aa762aad810d451fc2d99b3d71940b876a0acd8))
+* **runtime:** synchronize Windows cleanup with native regression proof ([#1782](https://github.com/ben-ranford/lopper/issues/1782)) ([a98f58d](https://github.com/ben-ranford/lopper/commit/a98f58df6a92594340cf4cc348bf2b8cb138e90b))
+* **shell:** remove inherited ShellCheck suppressions ([#1778](https://github.com/ben-ranford/lopper/issues/1778)) ([b59ec90](https://github.com/ben-ranford/lopper/commit/b59ec907a98ef0d903133f92fa1ee4a880aab4dc))
+* **tests:** prevent ETXTBSY in automation fixtures ([#1739](https://github.com/ben-ranford/lopper/issues/1739)) ([c74fd1a](https://github.com/ben-ranford/lopper/commit/c74fd1a0f9d12e11af4d063a6c261435a83b50a2))
+* **ui:** join terminal input relay during shutdown ([#1691](https://github.com/ben-ranford/lopper/issues/1691)) ([62ef873](https://github.com/ben-ranford/lopper/commit/62ef8732270c11bf8c9f3c322e1fff27603ae4ec))
+* **ui:** synchronize PTY resize observation ([#1738](https://github.com/ben-ranford/lopper/issues/1738)) ([ad4a59a](https://github.com/ben-ranford/lopper/commit/ad4a59ae0329c3d81acddd479a9a9447b1096d6f))
+
+
+### Documentation
+
+* **ci:** explain reuse-check status triage ([#1816](https://github.com/ben-ranford/lopper/issues/1816)) ([c4ad853](https://github.com/ben-ranford/lopper/commit/c4ad85325696320b449431afbbaa70694454bd7d))
+* **ci:** record protected reuse activation and recovery ([#1818](https://github.com/ben-ranford/lopper/issues/1818)) ([39a0937](https://github.com/ben-ranford/lopper/commit/39a0937b5714d4e1be37d98fc8a9645dc87b920f))
+
+
+### Code Refactoring
+
+* **async:** resolve main Sonar control-flow findings ([#1767](https://github.com/ben-ranford/lopper/issues/1767)) ([25a7b75](https://github.com/ben-ranford/lopper/commit/25a7b75e22427727f6061f74588477cf2a8b9a88))
+* consolidate production clone and shared helper cleanup ([#1804](https://github.com/ben-ranford/lopper/issues/1804)) ([3b08dd0](https://github.com/ben-ranford/lopper/commit/3b08dd0b24ea46ad0732870308a9e065b44b067f))
+* **php:** remove dynamic pattern lint suppression ([#1776](https://github.com/ben-ranford/lopper/issues/1776)) ([81f96df](https://github.com/ben-ranford/lopper/commit/81f96dfe0d8e7bebdb41f412838ced4cb47daf4a))
+* **php:** split dynamic pattern alternatives ([81f96df](https://github.com/ben-ranford/lopper/commit/81f96dfe0d8e7bebdb41f412838ced4cb47daf4a))
+* **report:** reuse shared stats builder ([#1756](https://github.com/ben-ranford/lopper/issues/1756)) ([deabd8a](https://github.com/ben-ranford/lopper/commit/deabd8aa1f83e385ce10818cb58f399a839163a9))
+
+## [1.8.8](https://github.com/ben-ranford/lopper/compare/v1.8.7...v1.8.8) (2026-09-22)
+
+
+### Preview Features
+
+* **tui:** add feature-flagged Stave UI ([#1500](https://github.com/ben-ranford/lopper/issues/1500)) ([fa9a7ea](https://github.com/ben-ranford/lopper/commit/fa9a7eaaa3e169771e7db103a92e5de2b9e00ba9))
+
+
+### Bug Fixes
+
+* **analysis:** warn when bounded file scans are truncated ([#1602](https://github.com/ben-ranford/lopper/issues/1602)) ([648a7c2](https://github.com/ben-ranford/lopper/commit/648a7c25dbca7b086a49ca761d7bdd6bb83a0a30))
+* **ci:** allow verified Renovate pull requests in the queue ([#1664](https://github.com/ben-ranford/lopper/issues/1664)) ([314e1ab](https://github.com/ben-ranford/lopper/commit/314e1abdf87b8dac721812e9c9674d12dfc99a2f))
+* **ci:** detect Go suppression comments after labels ([#1645](https://github.com/ben-ranford/lopper/issues/1645)) ([4221707](https://github.com/ben-ranford/lopper/commit/4221707717010f268f084671a7ca93ecb5f3acee))
+* **ci:** detect shell operator suppression comments ([#1650](https://github.com/ben-ranford/lopper/issues/1650)) ([60136a9](https://github.com/ben-ranford/lopper/commit/60136a938db75e20dc7360ead5b4ea9c72844c98))
+* **ci:** require review for Renovate updates ([#1591](https://github.com/ben-ranford/lopper/issues/1591)) ([eb4a781](https://github.com/ben-ranford/lopper/commit/eb4a781a018d6472b51eb69c68e9389cd4ae6d00))
+* **ci:** trust custom Homebrew remotes before tapping ([#1620](https://github.com/ben-ranford/lopper/issues/1620)) ([329c0c5](https://github.com/ben-ranford/lopper/commit/329c0c5fcfebce76e0322697573cfb9f6eedae24))
+* **deps:** update module charm.land/bubbletea/v2 to v2.0.9 ([#1627](https://github.com/ben-ranford/lopper/issues/1627)) ([e0407b9](https://github.com/ben-ranford/lopper/commit/e0407b9d24414e0902ab355a8d451cc6b02d0a87))
+* **deps:** update module github.com/charmbracelet/x/ansi to v0.11.8 ([#1671](https://github.com/ben-ranford/lopper/issues/1671)) ([b6a8365](https://github.com/ben-ranford/lopper/commit/b6a8365f7f695dc5398abcd02ff924b1688ae439))
+* **docs:** enforce deterministic manpage generation ([#1600](https://github.com/ben-ranford/lopper/issues/1600)) ([d46628d](https://github.com/ben-ranford/lopper/commit/d46628d193138087c8f3a96ab563d0e0d2d700a5))
+* **flags:** preserve immutable feature code history ([#1601](https://github.com/ben-ranford/lopper/issues/1601)) ([5cf4ffa](https://github.com/ben-ranford/lopper/commit/5cf4ffab74c102b8c3266dbb3e3659a2bb6c0384))
+* **flags:** retain stamped preview candidates ([#1592](https://github.com/ben-ranford/lopper/issues/1592)) ([7202b05](https://github.com/ben-ranford/lopper/commit/7202b05a6e8eea47c0fa0a3f5ab1dc3fcbd1c4af))
+* **go:** bound vendored module metadata reads ([#1595](https://github.com/ben-ranford/lopper/issues/1595)) ([064e08d](https://github.com/ben-ranford/lopper/commit/064e08da4d538e211be963f4899b45fadb54bb09))
+* **hooks:** isolate installed pre-commit checks ([#1632](https://github.com/ben-ranford/lopper/issues/1632)) ([e002b80](https://github.com/ben-ranford/lopper/commit/e002b8048b4301dae6585e3d4a8611aa0ef49062))
+* **policy:** enforce denied licenses with baselines ([#1599](https://github.com/ben-ranford/lopper/issues/1599)) ([d691708](https://github.com/ben-ranford/lopper/commit/d6917081cd1c5abc2ccc4305baaa9a9328d11dd7))
+* **policy:** enforce the local policy pack contract ([#1593](https://github.com/ben-ranford/lopper/issues/1593)) ([ff07368](https://github.com/ben-ranford/lopper/commit/ff073681acbc41cee00ed8603231847a7f34606e))
+* **report:** retain security risks below confidence threshold ([#1597](https://github.com/ben-ranford/lopper/issues/1597)) ([b9bf749](https://github.com/ben-ranford/lopper/commit/b9bf749f256b61cf4deab932d13929e3a3e0c884))
+* **review:** ignore SemVer prefix-only version changes ([#1594](https://github.com/ben-ranford/lopper/issues/1594)) ([9c386a2](https://github.com/ben-ranford/lopper/commit/9c386a2294614268558e892a4c3e4d6130c0e862))
+* **swift:** ignore Carthage-only auto detection signals ([#1588](https://github.com/ben-ranford/lopper/issues/1588)) ([fb2cdf7](https://github.com/ben-ranford/lopper/commit/fb2cdf773dd1a830be1e33043f0b6cc50407ee83))
+
+## [1.8.7](https://github.com/ben-ranford/lopper/compare/v1.8.6...v1.8.7) (2026-09-10)
+
+* Source builds require Go `1.27.1` or newer (previously `1.27.0`).
+
+
+### Bug Fixes
+
+* **ci:** move suppression verification to trusted pull_request_target workflow ([#1549](https://github.com/ben-ranford/lopper/issues/1549)) ([317ff4c](https://github.com/ben-ranford/lopper/commit/317ff4cbf1c3eabb1ff0ae1b05bb75beca9ce475))
+* **dart:** bound multiline directive parsing ([#1558](https://github.com/ben-ranford/lopper/issues/1558)) ([943d12d](https://github.com/ben-ranford/lopper/commit/943d12d9d710910133256de1a02cdc2f80dbcba3))
+* **dart:** bound pubspec parsing ([#1560](https://github.com/ben-ranford/lopper/issues/1560)) ([c5c1e7a](https://github.com/ben-ranford/lopper/commit/c5c1e7a5991311ada4926cd44410bb18bff84a07))
+* **dart:** exclude multiline alias declarations ([#1565](https://github.com/ben-ranford/lopper/issues/1565)) ([a09fac3](https://github.com/ben-ranford/lopper/commit/a09fac3d82adeee4f10dfab8929e71ac903f1896))
+* **dashboard:** allow config-only defaults ([#1567](https://github.com/ben-ranford/lopper/issues/1567)) ([cbd0379](https://github.com/ben-ranford/lopper/commit/cbd037911efdfba4d32d254ffce84e35fa223841))
+* **dashboard:** bound repoUrl git materialization with a deadline ([#1554](https://github.com/ben-ranford/lopper/issues/1554)) ([8d4d42a](https://github.com/ben-ranford/lopper/commit/8d4d42acf8c35aaefbcacbe662a081f269b011fb))
+* **dashboard:** keep SBOM path identities portable ([#1564](https://github.com/ben-ranford/lopper/issues/1564)) ([5c745f6](https://github.com/ben-ranford/lopper/commit/5c745f6bebe7c6046ad3b399205378785acd4ebb))
+* **dashboard:** route codeowners paths with spaces ([#1566](https://github.com/ben-ranford/lopper/issues/1566)) ([44716dc](https://github.com/ben-ranford/lopper/commit/44716dcbdac5fb4be83046184adc24777d3957c9))
+* **deps:** update module golang.org/x/mod to v0.41.0 ([1c2a1a0](https://github.com/ben-ranford/lopper/commit/1c2a1a0384eab6a4be634b3d6c2d08f389a83cac))
+* **deps:** update module golang.org/x/sys to v0.48.0 ([c0eddc2](https://github.com/ben-ranford/lopper/commit/c0eddc2326432827c993352c3f3720a1ace61511))
+* **dotnet:** bound distributed lockfile scans ([#1561](https://github.com/ben-ranford/lopper/issues/1561)) ([36c35eb](https://github.com/ben-ranford/lopper/commit/36c35eb8f9a6d68d2fc2ccf97aa0cbc9661ea40d))
+* **dotnet:** parse form-feed after directives ([#1563](https://github.com/ben-ranford/lopper/issues/1563)) ([e1212d1](https://github.com/ben-ranford/lopper/commit/e1212d1fe6ac005f5ed16fa3008784b48a2c7398))
+* **dotnet:** stream source discovery ([#1562](https://github.com/ben-ranford/lopper/issues/1562)) ([8ea0d96](https://github.com/ben-ranford/lopper/commit/8ea0d968f58667882f73c3647e83a55a1ec0ce3c))
+* **manifests:** skip malformed parser inputs ([#1557](https://github.com/ben-ranford/lopper/issues/1557)) ([86f08a1](https://github.com/ben-ranford/lopper/commit/86f08a14d2487cebe629443b45ecbf1738779224))
+* **powershell:** bound module array nesting ([#1559](https://github.com/ben-ranford/lopper/issues/1559)) ([9383417](https://github.com/ben-ranford/lopper/commit/9383417c962e70ed72b00ab9e7594b4667c4492e))
+* **release:** document Go 1.27.1 build and VS Code requirements ([#1582](https://github.com/ben-ranford/lopper/issues/1582)) ([2efc873](https://github.com/ben-ranford/lopper/commit/2efc873c8c22ed35657972e8a6d2f5cf6b0fbcd3))
+* **release:** generate Go build requirement notes automatically ([#1584](https://github.com/ben-ranford/lopper/issues/1584)) ([557bb3d](https://github.com/ben-ranford/lopper/commit/557bb3d9b03e42519c407d883736ef87861d9199))
+* **release:** validate generated Homebrew formulas ([#1580](https://github.com/ben-ranford/lopper/issues/1580)) ([fe3c877](https://github.com/ben-ranford/lopper/commit/fe3c877e195657e505173f4cd1afd266e7b625ba))
+
+
+### Performance Improvements
+
+* **ci:** parallelize PR verification without dropping gates ([#1570](https://github.com/ben-ranford/lopper/issues/1570)) ([c3d861c](https://github.com/ben-ranford/lopper/commit/c3d861cd66cf94d9e006e10821a43fb679c99af4))
+
+
+### Code Refactoring
+
+* **sbom:** share component ref allocation ([#1568](https://github.com/ben-ranford/lopper/issues/1568)) ([e7e40bd](https://github.com/ben-ranford/lopper/commit/e7e40bd678df9c74e4336db12f05f28baffc2c74))
+
 ## [1.8.6](https://github.com/ben-ranford/lopper/compare/v1.8.5...v1.8.6) (2026-09-01)
 
 

@@ -40,12 +40,13 @@ func ParseFormat(value string) (Format, error) {
 }
 
 type RepoInput struct {
-	Name           string       `json:"name"`
-	Path           string       `json:"path"`
-	RepoURL        string       `json:"repo_url,omitempty"`
-	Revision       RepoRevision `json:"revision,omitempty"`
-	ResolvedCommit string       `json:"resolved_commit,omitempty"`
-	Language       string       `json:"language,omitempty"`
+	Name           string          `json:"name"`
+	Path           string          `json:"path"`
+	RepoURL        string          `json:"repo_url,omitempty"`
+	Revision       RepoRevision    `json:"revision,omitempty"`
+	ResolvedCommit string          `json:"resolved_commit,omitempty"`
+	Language       string          `json:"language,omitempty"`
+	Analysis       AnalysisOptions `json:"-"`
 }
 
 type RepoRevision struct {
@@ -122,13 +123,14 @@ type CrossRepoDependency struct {
 }
 
 type PortfolioComponent struct {
-	Repo      string `json:"repo"`
-	RepoPath  string `json:"repo_path,omitempty"`
-	Language  string `json:"language,omitempty"`
-	Name      string `json:"name"`
-	Version   string `json:"version,omitempty"`
-	PURL      string `json:"purl,omitempty"`
-	Ecosystem string `json:"ecosystem,omitempty"`
+	Repo               string `json:"repo"`
+	RepoPath           string `json:"repo_path,omitempty"`
+	RepoLabelGenerated bool   `json:"repo_label_generated,omitempty"`
+	Language           string `json:"language,omitempty"`
+	Name               string `json:"name"`
+	Version            string `json:"version,omitempty"`
+	PURL               string `json:"purl,omitempty"`
+	Ecosystem          string `json:"ecosystem,omitempty"`
 }
 
 type Summary struct {
@@ -162,6 +164,7 @@ type RemediationItem struct {
 }
 
 type BaselineComparison struct {
+	comparableWasteIncrease   *float64
 	BaselineKey               string                 `json:"baseline_key"`
 	CurrentKey                string                 `json:"current_key,omitempty"`
 	SummaryDelta              SummaryDelta           `json:"summary_delta"`

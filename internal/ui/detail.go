@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ben-ranford/lopper/internal/analysis"
 	"github.com/ben-ranford/lopper/internal/report"
@@ -20,7 +23,7 @@ type Detail struct {
 
 const noneLabel = "  (none)"
 
-func NewDetail(out io.Writer, analyzer analysis.Analyser, repoPath string, language string) *Detail {
+func NewDetail(out io.Writer, analyzer analysis.Analyser, repoPath, language string) *Detail {
 	if language == "" {
 		language = "auto"
 	}
@@ -268,27 +271,23 @@ func printCodemodMode(out io.Writer, mode string) error {
 }
 
 func printCodemodSuggestions(out io.Writer, suggestions []detailCodemodSuggestionView) error {
-	lines := make([]string, 0, len(suggestions))
-	for _, suggestion := range suggestions {
-		lines = append(lines, fmt.Sprintf("%s:%d %s -> %s", suggestion.File, suggestion.Line, suggestion.FromModule, suggestion.ToModule))
-	}
-	return printCodemodLineCollection(out, "suggestions", lines)
+	return printCodemodLineCollection(out, "suggestions", suggestions, func(suggestion detailCodemodSuggestionView) string {
+		return fmt.Sprintf("%s:%d %s -> %s", suggestion.File, suggestion.Line, suggestion.FromModule, suggestion.ToModule)
+	})
 }
 
 func printCodemodSkips(out io.Writer, skips []detailCodemodSkipView) error {
-	lines := make([]string, 0, len(skips))
-	for _, skip := range skips {
-		lines = append(lines, fmt.Sprintf("%s:%d [%s] %s", skip.File, skip.Line, skip.ReasonCode, skip.Message))
-	}
-	return printCodemodLineCollection(out, "skips", lines)
+	return printCodemodLineCollection(out, "skips", skips, func(skip detailCodemodSkipView) string {
+		return fmt.Sprintf("%s:%d [%s] %s", skip.File, skip.Line, skip.ReasonCode, skip.Message)
+	})
 }
 
-func printCodemodLineCollection(out io.Writer, label string, lines []string) error {
-	if err := writef(out, "  - %s: %d\n", label, len(lines)); err != nil {
+func printCodemodLineCollection[T any](out io.Writer, label string, items []T, format func(T) string) error {
+	if err := writef(out, "  - %s: %d\n", label, len(items)); err != nil {
 		return err
 	}
-	for _, line := range lines {
-		if err := writef(out, "    - %s\n", line); err != nil {
+	for _, elem := range items {
+		if err := writef(out, "    - %s\n", format(elem)); err != nil {
 			return err
 		}
 	}
@@ -299,9 +298,19 @@ func printCodemodActionHint(out io.Writer, suggestions []detailCodemodSuggestion
 	if len(suggestions) == 0 {
 		return nil
 	}
-	actionTarget := firstNonEmpty(actionTargets...)
+	actionTarget := ""
+	for _, target := range actionTargets {
+		if strings.TrimSpace(target) != "" {
+			actionTarget = target
+			break
+		}
+	}
 	if actionTarget == "" {
 		return nil
+	}
+	if !utf8.ValidString(actionTarget) || strings.HasPrefix(actionTarget, "-") || strings.ContainsAny(actionTarget, `"\`) ||
+		strings.IndexFunc(actionTarget, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		actionTarget = strconv.Quote(actionTarget)
 	}
 	return writef(out, "  - action: apply-codemod %s --confirm\n", actionTarget)
 }
@@ -609,9 +618,5 @@ func isDetailCommand(input string) (string, bool) {
 	if command != "open" && command != "detail" {
 		return "", false
 	}
-	dependency := strings.TrimSpace(args)
-	if dependency == "" {
-		return "", false
-	}
-	return dependency, true
+	return strings.TrimSpace(args), true
 }

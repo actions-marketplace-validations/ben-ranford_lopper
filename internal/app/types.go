@@ -2,6 +2,7 @@ package app
 
 import (
 	"github.com/ben-ranford/lopper/internal/analysis"
+	"github.com/ben-ranford/lopper/internal/dashboard"
 	"github.com/ben-ranford/lopper/internal/featureflags"
 	"github.com/ben-ranford/lopper/internal/notify"
 	"github.com/ben-ranford/lopper/internal/report"
@@ -75,6 +76,8 @@ type AnalyseRequest struct {
 }
 
 type TUIRequest struct {
+	UIPreference      string
+	StaveExplicit     bool
 	Language          string
 	SnapshotPath      string
 	Filter            string
@@ -84,16 +87,22 @@ type TUIRequest struct {
 	BaselinePath      string
 	BaselineStorePath string
 	BaselineKey       string
+	Features          featureflags.Set
+	UseStavePreview   bool
 }
 
 type DashboardRepo struct {
 	Name     string
 	Path     string
 	Language string
+	Analysis dashboard.AnalysisOptions
 }
 
 type DashboardRequest struct {
 	Repos             []DashboardRepo
+	Analysis          dashboard.AnalysisOptions
+	NotificationFlags *notify.Overrides
+	Warn              func(string)
 	ConfigPath        string
 	Format            string
 	OutputPath        string

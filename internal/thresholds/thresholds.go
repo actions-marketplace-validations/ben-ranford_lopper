@@ -123,6 +123,10 @@ func (o *Overrides) HasLicenseDenyListOverride() bool {
 	return o.licenseDenyListSet
 }
 
+func (o *Overrides) suppliesLicenseDenyList() bool {
+	return o.HasLicenseDenyListOverride() || len(o.LicenseDenyList) > 0
+}
+
 func RemovalCandidateWeights(v Values) report.RemovalCandidateWeights {
 	return report.RemovalCandidateWeights{
 		Usage:      v.RemovalCandidateWeightUsage,
@@ -190,7 +194,7 @@ func (o *Overrides) Apply(base Values) Values {
 	if o.LockfileDriftPolicy != nil {
 		resolved.LockfileDriftPolicy = *o.LockfileDriftPolicy
 	}
-	if o.licenseDenyListSet || len(o.LicenseDenyList) > 0 {
+	if o.suppliesLicenseDenyList() {
 		resolved.LicenseDenyList = append(make([]string, 0, len(o.LicenseDenyList)), o.LicenseDenyList...)
 	}
 	if o.LicenseFailOnDeny != nil {
@@ -338,18 +342,5 @@ func normalizeDenyList(values []string) []string {
 }
 
 func normalizeSPDXID(value string) string {
-	var b strings.Builder
-	for _, r := range value {
-		switch {
-		case r >= 'a' && r <= 'z':
-			b.WriteRune(r - 'a' + 'A')
-		case r >= 'A' && r <= 'Z':
-			b.WriteRune(r)
-		case r >= '0' && r <= '9':
-			b.WriteRune(r)
-		case r == '-', r == '.', r == '+':
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
+	return report.NormalizeSPDXID(value)
 }

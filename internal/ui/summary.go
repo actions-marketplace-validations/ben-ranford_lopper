@@ -47,16 +47,22 @@ func (s *Summary) Start(ctx context.Context, opts Options) error {
 		return err
 	}
 
+	if supportsStaveInteractiveTerminal(s.In, s.Out) {
+		return s.runTerminal(ctx, opts, reportView)
+	}
+
 	reader := bufio.NewReader(s.In)
 	state := buildSummaryState(opts)
 	refreshInPlace := supportsScreenRefresh(s.Out)
+	var feedback strings.Builder
+	commandSummary := s
+	if refreshInPlace {
+		commandView := *s
+		commandView.Out = io.MultiWriter(s.Out, &feedback)
+		commandSummary = &commandView
+	}
 	for {
-		if refreshInPlace {
-			if err := clearSummaryScreen(s.Out); err != nil {
-				return err
-			}
-		}
-		if err := s.renderSummaryOutput(reportView, &state); err != nil {
+		if err := s.renderSummaryFrame(reportView, &state, refreshInPlace, feedback.String()); err != nil {
 			return err
 		}
 
@@ -64,7 +70,8 @@ func (s *Summary) Start(ctx context.Context, opts Options) error {
 		if err != nil {
 			return err
 		}
-		quit, err := s.handleSummaryInputMutable(ctx, &opts, &reportView, &state, input)
+		feedback.Reset()
+		quit, err := commandSummary.handleSummaryInputMutable(ctx, &opts, &reportView, &state, input)
 		if err != nil {
 			return err
 		}
@@ -72,6 +79,24 @@ func (s *Summary) Start(ctx context.Context, opts Options) error {
 			return nil
 		}
 	}
+}
+
+// Replay the latest command output after clearing an in-place screen, until the
+// reader delivers the next input.
+func (s *Summary) renderSummaryFrame(reportView summaryReportView, state *summaryState, refreshInPlace bool, feedback string) error {
+	if refreshInPlace {
+		if err := clearSummaryScreen(s.Out); err != nil {
+			return err
+		}
+	}
+	if err := s.renderSummaryOutput(reportView, state); err != nil {
+		return err
+	}
+	if feedback == "" {
+		return nil
+	}
+	_, err := io.WriteString(s.Out, feedback)
+	return err
 }
 
 func (s *Summary) renderSummaryOutput(reportView summaryReportView, state *summaryState) error {
@@ -144,7 +169,12 @@ func (s *Summary) handleSummaryActionInput(ctx context.Context, opts *Options, r
 	if err != nil {
 		return true, writeSummaryActionError(s.Out, err)
 	}
-	return true, s.runSummaryAction(ctx, opts, reportView, state, action)
+	err = s.runSummaryAction(ctx, opts, reportView, state, action)
+	var reported *summaryActionReportedError
+	if errors.As(err, &reported) {
+		return true, nil
+	}
+	return true, err
 }
 
 func (s *Summary) handleSummaryCommandInput(reportView *summaryReportView, state *summaryState, input string) error {
@@ -331,6 +361,8 @@ func summaryHelpText() string {
 		"  w                    Sort by waste\n" +
 		"  page <n>             Jump to page number\n" +
 		"  next | prev          Page navigation\n" +
+		"  left | right         Page at empty prompt; move within command\n" +
+		"  home | end           Move to command start/end (terminal only)\n" +
 		"  n | p                Page shortcuts\n" +
 		"  size <n>             Change page size\n" +
 		"  open <dependency>    Show dependency detail\n" +
@@ -400,23 +432,23 @@ func pageCount(total, pageSize int) int {
 	if total <= 0 {
 		return 1
 	}
-	return (total + pageSize - 1) / pageSize
+	return 1 + (total-1)/pageSize
 }
 
-func paginateDependencies(deps []summaryDependencyView, page int, pageSize int) []summaryDependencyView {
+func paginateDependencies(deps []summaryDependencyView, page, pageSize int) []summaryDependencyView {
 	if pageSize <= 0 {
 		return deps
 	}
 	if page < 1 {
 		page = 1
 	}
-	start := (page - 1) * pageSize
-	if start >= len(deps) {
+	if len(deps) == 0 || page > pageCount(len(deps), pageSize) {
 		return nil
 	}
-	end := start + pageSize
-	if end > len(deps) {
-		end = len(deps)
+	start := (page - 1) * pageSize
+	end := len(deps)
+	if pageSize < end-start {
+		end = start + pageSize
 	}
 	return deps[start:end]
 }
@@ -465,6 +497,7 @@ func (s *Summary) analyseSummaryView(ctx context.Context, opts Options) (summary
 		RepoPath: opts.RepoPath,
 		TopN:     opts.TopN,
 		Language: opts.Language,
+		Features: opts.Features,
 	})
 	if err != nil {
 		return summaryReportView{}, err
@@ -608,7 +641,7 @@ func (s *Summary) formatSummaryDisplay(display summaryDisplayView) (string, erro
 	return s.Formatter(display)
 }
 
-func renderSummaryFrame(formatted string, state summaryState, totalPages int, totalDependencies int) string {
+func renderSummaryFrame(formatted string, state summaryState, totalPages, totalDependencies int) string {
 	var builder strings.Builder
 	fmt.Fprintln(&builder, "Lopper TUI (summary)")
 	fmt.Fprintf(&builder, "Sort: %s | Page: %d/%d | Page size: %d | Total deps: %d\n", state.sortMode, state.page, totalPages, state.pageSize, totalDependencies)

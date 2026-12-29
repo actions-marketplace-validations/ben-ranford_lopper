@@ -25,9 +25,7 @@ type scanResult struct {
 }
 
 type fileScan struct {
-	Path    string
-	Imports []importBinding
-	Usage   map[string]int
+	shared.ScannedFile
 	Dynamic bool
 }
 
@@ -115,11 +113,11 @@ func (c *scanCoordinator) scanEntry(path string, entry fs.DirEntry) error {
 	return c.scanFile(path)
 }
 
-func scanDirEntry(repoPath string, path string, entry fs.DirEntry, state *scanState) error {
+func scanDirEntry(repoPath, path string, entry fs.DirEntry, state *scanState) error {
 	return scanDirEntryWithExcludedPaths(repoPath, path, entry, state, nil)
 }
 
-func scanDirEntryWithExcludedPaths(repoPath string, path string, entry fs.DirEntry, state *scanState, excludedPaths map[string]struct{}) error {
+func scanDirEntryWithExcludedPaths(repoPath, path string, entry fs.DirEntry, state *scanState, excludedPaths map[string]struct{}) error {
 	if shared.IsExcludedPath(excludedPaths, path) {
 		return filepath.SkipDir
 	}
@@ -164,7 +162,7 @@ func (c *scanCoordinator) scanFile(path string) error {
 	}
 	parsed := parsePHPImports(content, relPath, resolver)
 	usage := shared.CountUsage(content, parsed.imports)
-	dynamic := hasDynamicPatterns(content)
+	dynamic := hasDynamicPatterns(content, relPath, resolver.allowPHPShortOpenTags)
 
 	mergeDependencyCounts(c.result.GroupedImportsByDependency, parsed.groupedByDep)
 	if dynamic {
@@ -192,15 +190,17 @@ func (c *scanCoordinator) scanFile(path string) error {
 		c.result.UsageIncomplete = true
 	}
 	c.result.Files = append(c.result.Files, fileScan{
-		Path:    relPath,
-		Imports: parsed.imports,
-		Usage:   usage,
+		ScannedFile: shared.ScannedFile{
+			Path:    relPath,
+			Imports: parsed.imports,
+			Usage:   usage,
+		},
 		Dynamic: dynamic,
 	})
 	return nil
 }
 
-func scanFileEntry(repoPath string, path string, resolver composerResolver, result *scanResult, state *scanState) error {
+func scanFileEntry(repoPath, path string, resolver composerResolver, result *scanResult, state *scanState) error {
 	coordinator := scanCoordinator{
 		repoPath: repoPath,
 		resolver: resolver,
@@ -291,8 +291,4 @@ func readPHPFile(repoPath, path string) ([]byte, string, error) {
 func hasComposerManifest(path string) bool {
 	_, err := os.Stat(filepath.Join(path, composerJSONName))
 	return err == nil
-}
-
-func phpFileUsages(scan scanResult) []shared.FileUsage {
-	return shared.MapFileUsages(scan.Files, func(file fileScan) []shared.ImportRecord { return file.Imports }, func(file fileScan) map[string]int { return file.Usage })
 }

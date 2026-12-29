@@ -75,8 +75,35 @@ void main() {
 	if imports[0].Dependency != "http" || imports[0].Local != "http" {
 		t.Fatalf("expected http alias binding, got %#v", imports[0])
 	}
-	if imports[0].Location.Line != 1 || imports[0].Location.Column != 1 {
-		t.Fatalf("expected multiline directive location at line 1 column 1, got %#v", imports[0].Location)
+	if imports[0].Location.Line != 2 || imports[0].Location.Column != 8 {
+		t.Fatalf("expected multiline alias location at line 2 column 8, got %#v", imports[0].Location)
+	}
+}
+
+func TestParseDartImportsLocatesLargeSplitShowList(t *testing.T) {
+	const symbols = 8192
+	var content strings.Builder
+	content.WriteString("import 'package:foo/foo.dart' show Symbol0000,\n")
+	for index := 1; index < symbols; index++ {
+		suffix := ","
+		if index == symbols-1 {
+			suffix = ";"
+		}
+		fmt.Fprintf(&content, "    Symbol%04d%s\n", index, suffix)
+	}
+
+	imports := parseDartImports([]byte(content.String()), "lib/main.dart", map[string]dependencyInfo{"foo": {}}, map[string]int{})
+	if len(imports) != symbols {
+		t.Fatalf("expected %d imports, got %d", symbols, len(imports))
+	}
+	for _, index := range []int{0, symbols / 2, symbols - 1} {
+		binding := imports[index]
+		if want := fmt.Sprintf("Symbol%04d", index); binding.Local != want {
+			t.Fatalf("binding %d local = %q, want %q", index, binding.Local, want)
+		}
+		if want := index + 1; binding.Location.Line != want {
+			t.Fatalf("binding %d line = %d, want %d", index, binding.Location.Line, want)
+		}
 	}
 }
 
@@ -127,24 +154,6 @@ import 'package:http/http.dart' as http;
 				t.Fatalf("expected http import binding, got %#v", imports[0])
 			}
 		})
-	}
-}
-
-func TestStripBlockCommentLineBranches(t *testing.T) {
-	if line, depth := stripBlockCommentLine("import 'package:http/http.dart';", 0); line != "import 'package:http/http.dart';" || depth != 0 {
-		t.Fatalf("expected non-comment line to pass through, got stripped=%q depth=%d", line, depth)
-	}
-
-	if commentedLine, depth := stripBlockCommentLine("// block comment opener /* ignored", 0); commentedLine != "// block comment opener /* ignored" || depth != 0 {
-		t.Fatalf("expected line comment opener to stop block-comment scanning, got stripped=%q depth=%d", commentedLine, depth)
-	}
-
-	if blockCommentLine, depth := stripBlockCommentLine("  // still inside block comment", 1); depth != 1 || len(blockCommentLine) != len("  // still inside block comment") || strings.TrimSpace(blockCommentLine) != "" {
-		t.Fatalf("expected line comment inside block comment to stay stripped, got stripped=%q depth=%d", blockCommentLine, depth)
-	}
-
-	if nestedBlockCommentLine, depth := stripBlockCommentLine("/* outer /* inner */ tail */", 0); depth != 0 || len(nestedBlockCommentLine) != len("/* outer /* inner */ tail */") || strings.TrimSpace(nestedBlockCommentLine) != "" {
-		t.Fatalf("expected nested block comment to balance on one line, got stripped=%q depth=%d", nestedBlockCommentLine, depth)
 	}
 }
 
@@ -219,6 +228,36 @@ func TestCollectDirectiveBranches(t *testing.T) {
 	}); !ok || consumed != 2 || !strings.Contains(directive, "show Foo;") {
 		t.Fatalf("expected directive terminator before trailing comment, got directive=%q consumed=%d ok=%v", directive, consumed, ok)
 	}
+}
+
+func TestCollectDirectiveLargeContinuationUsesBoundedAllocations(t *testing.T) {
+	const continuationCount = 4096
+	lines := collectDirectiveContinuationLines(continuationCount)
+	smallAllocations := collectDirectiveAllocations(t, collectDirectiveContinuationLines(8))
+	largeAllocations := collectDirectiveAllocations(t, lines)
+	if largeAllocations > smallAllocations+2 {
+		t.Fatalf("expected bounded allocation growth from 8 to %d continuation lines, got small=%f large=%f", continuationCount, smallAllocations, largeAllocations)
+	}
+}
+
+func collectDirectiveContinuationLines(continuationCount int) []string {
+	lines := make([]string, 0, continuationCount+1)
+	lines = append(lines, "import 'package:http/http.dart'")
+	for range continuationCount - 1 {
+		lines = append(lines, "  show HttpClient")
+	}
+	lines = append(lines, "  as http;")
+	return lines
+}
+
+func collectDirectiveAllocations(t *testing.T, lines []string) float64 {
+	t.Helper()
+	return testing.AllocsPerRun(100, func() {
+		directive, consumed, ok := collectDirective(lines)
+		if !ok || consumed != len(lines) || !strings.HasSuffix(directive, "as http;") {
+			t.Fatalf("expected large multiline directive to parse, got directive=%q consumed=%d ok=%v", directive, consumed, ok)
+		}
+	})
 }
 
 func TestBuildDirectiveBindingsBranches(t *testing.T) {
@@ -606,9 +645,6 @@ func TestStringAndPathHelperBranches(t *testing.T) {
 }
 
 func TestThresholdAndWarningBranches(t *testing.T) {
-	if recommendationPriorityRank("high") != 0 || recommendationPriorityRank("medium") != 1 || recommendationPriorityRank("low") != 2 {
-		t.Fatalf("unexpected recommendation priority ranks")
-	}
 
 	if got := resolveMinUsageRecommendationThreshold(nil); got != thresholds.Defaults().MinUsagePercentForRecommendations {
 		t.Fatalf("unexpected default min usage threshold: %d", got)

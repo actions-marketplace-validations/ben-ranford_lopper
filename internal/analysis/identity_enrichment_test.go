@@ -1,13 +1,14 @@
 package analysis
 
 import (
-	"encoding/xml"
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/ben-ranford/lopper/internal/lang/shared"
 	"github.com/ben-ranford/lopper/internal/language"
 	"github.com/ben-ranford/lopper/internal/report"
 	"github.com/ben-ranford/lopper/internal/testutil"
@@ -75,11 +76,8 @@ func TestIdentityHelperGuardBranches(t *testing.T) {
 	if got := canonicalIdentityEcosystem("unknown", ""); got != "unknown" {
 		t.Fatalf("expected language-derived canonical ecosystem fallback, got %q", got)
 	}
-	if purl, ok := scopedNPMPackageURL("npm", "", "@scope", "1.0.0"); ok || purl != "" {
-		t.Fatalf("expected malformed scoped npm package to be rejected, purl=%q ok=%v", purl, ok)
-	}
-	if got := escapePURLPathSegments(" /github.com//acme/ ", " lib "); got != "github.com/acme/lib" {
-		t.Fatalf("expected empty PURL path segments to be skipped, got %q", got)
+	if got := packageURL("npm", "", "@scope", "1.0.0"); got != "" {
+		t.Fatalf("expected malformed scoped npm package to be unavailable, got %q", got)
 	}
 	if name, ok := packageLockResolvedName([]string{"@scope", "pkg", "extra"}, ""); ok || name != "" {
 		t.Fatalf("expected unsupported package-lock path shape to be rejected, name=%q ok=%v", name, ok)
@@ -1274,6 +1272,20 @@ func TestCollectJSLockfileIdentityEvidenceWrapperUsesDiscoveredPaths(t *testing.
 	assertNoIdentityEvidence(t, index, identityKey("js-ts", "ignored-dot-cache"))
 }
 
+func TestCollectJSLockfileIdentityEvidenceStopsAfterContextCancellation(t *testing.T) {
+	repoPath := t.TempDir()
+	firstPath := filepath.Join(repoPath, "package-lock.json")
+	secondPath := filepath.Join(repoPath, "apps", "web", "package-lock.json")
+	testutil.MustWriteFile(t, firstPath, `{"dependencies":{"first":{"version":"1.0.0"}}}`)
+	testutil.MustWriteFile(t, secondPath, `{"dependencies":{"second":{"version":"2.0.0"}}}`)
+
+	index := identityIndex{}
+	collectJSLockfileIdentityEvidenceFromPathsWithContext(&catalogCancelContext{remaining: 1}, repoPath, index, []string{firstPath, secondPath}, newIdentityWarningCollector(repoPath))
+
+	assertSingleIdentityEvidence(t, index, identityKey("js-ts", "first"), "1.0.0", "package-lock.json")
+	assertNoIdentityEvidence(t, index, identityKey("js-ts", "second"))
+}
+
 func TestCollectJSIdentityEvidenceAggregatesRootAndNestedSourcesWithoutMasking(t *testing.T) {
 	repoPath := t.TempDir()
 	testutil.MustWriteFile(t, filepath.Join(repoPath, "node_modules", "left-pad", "package.json"), `{"name":"left-pad","version":"1.3.0"}`)
@@ -1369,12 +1381,11 @@ func TestJSLockfileCollectorsIgnoreInvalidDocuments(t *testing.T) {
 }
 
 func TestMavenPropertyResolutionHelpersResolveNestedValuesAndRejectCycles(t *testing.T) {
-	props := pomProperties{Entries: []pomProperty{
-		{Value: "ignored"},
-		{XMLName: xml.Name{Local: "revision"}, Value: " ${release} "},
-		{XMLName: xml.Name{Local: "release"}, Value: "1.2.3"},
-	}}
-	values := props.values()
+	parsed, err := shared.DecodePOM([]byte(`<project><properties><revision> ${release} </revision><release>1.2.3</release></properties></project>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := parsed.IdentityPolicy().Properties
 	if values["revision"] != "${release}" {
 		t.Fatalf("expected trimmed property value, got %#v", values)
 	}
@@ -1420,10 +1431,10 @@ func TestCollectGradleIdentityEvidenceFromPathsScopesLocksToOwningProjectAndIgno
 	testutil.MustWriteFile(t, otherProjectBuild, `dependencies { implementation "com.other:other-lib:3.0.0" }`)
 
 	indexA := identityIndex{}
-	collectGradleIdentityEvidenceFromPaths(repoPath, indexA, []string{otherProjectBuild, subprojectBuild, rootBuild}, []string{subprojectLockOnly, subprojectLock, rootLock}, nil)
+	collectGradleIdentityEvidenceFromPaths(context.Background(), repoPath, indexA, []string{otherProjectBuild, subprojectBuild, rootBuild}, []string{subprojectLockOnly, subprojectLock, rootLock}, nil)
 
 	indexB := identityIndex{}
-	collectGradleIdentityEvidenceFromPaths(repoPath, indexB, []string{rootBuild, subprojectBuild, otherProjectBuild}, []string{rootLock, subprojectLock, subprojectLockOnly}, nil)
+	collectGradleIdentityEvidenceFromPaths(context.Background(), repoPath, indexB, []string{rootBuild, subprojectBuild, otherProjectBuild}, []string{rootLock, subprojectLock, subprojectLockOnly}, nil)
 
 	if !reflect.DeepEqual(indexA, indexB) {
 		t.Fatalf("expected Gradle evidence to ignore lexical input order, got %#v vs %#v", indexA, indexB)

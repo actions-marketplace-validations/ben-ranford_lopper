@@ -5,10 +5,27 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/ben-ranford/lopper/internal/report"
 )
+
+// summaryActionReportedError records a backend failure after its safe,
+// user-facing message has already been written. Legacy input treats it as
+// handled; typed Stave actions preserve the failure for callers and transcripts.
+type summaryActionReportedError struct{ err error }
+
+func (e *summaryActionReportedError) Error() string { return e.err.Error() }
+func (e *summaryActionReportedError) Unwrap() error { return e.err }
+
+func reportSummaryActionFailure(writer io.Writer, prefix string, cause error) error {
+	if err := writeSummaryActionMessage(writer, fmt.Sprintf("%s: %s\n", prefix, sanitizeTerminalString(cause.Error()))); err != nil {
+		return err
+	}
+	return &summaryActionReportedError{err: cause}
+}
 
 const defaultTUIBaselineStorePath = ".artifacts/lopper-baselines"
 
@@ -47,6 +64,10 @@ func parseSummaryAction(input string, state *summaryState) (summaryAction, bool,
 
 	switch command {
 	case "apply-codemod", "codemod-apply":
+		args, err := splitSummaryCodemodArguments(strings.TrimSpace(input)[len(command):])
+		if err != nil {
+			return summaryAction{}, true, err
+		}
 		return parseSummaryCodemodApplyAction(args, state)
 	case "save-baseline", "baseline-save":
 		return parseSummaryBaselineSaveAction(args)
@@ -55,6 +76,49 @@ func parseSummaryAction(input string, state *summaryState) (summaryAction, bool,
 	default:
 		return summaryAction{}, false, nil
 	}
+}
+
+// Quoted tokens retain their delimiters until option parsing so a quoted flag
+// is dependency data. This is a string-literal grammar, never shell evaluation.
+func splitSummaryCodemodArguments(input string) ([]string, error) {
+	var args []string
+	for input = strings.TrimSpace(input); input != ""; input = strings.TrimSpace(input) {
+		token, err := summaryCodemodArgumentPrefix(input)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, token)
+		input = input[len(token):]
+	}
+	return args, nil
+}
+
+func summaryCodemodArgumentPrefix(input string) (string, error) {
+	if strings.HasPrefix(input, `"`) {
+		token, err := strconv.QuotedPrefix(input)
+		if err != nil {
+			return "", fmt.Errorf("invalid quoted codemod dependency: %w", err)
+		}
+		rest := input[len(token):]
+		if rest != "" && strings.TrimLeftFunc(rest, unicode.IsSpace) == rest {
+			return "", fmt.Errorf("quoted codemod dependency must be followed by whitespace")
+		}
+		return token, nil
+	}
+	if end := strings.IndexFunc(input, unicode.IsSpace); end >= 0 {
+		return input[:end], nil
+	}
+	return input, nil
+}
+
+func summaryCodemodDependencyArgument(arg string) (string, error) {
+	if strings.HasPrefix(arg, `"`) {
+		return strconv.Unquote(arg)
+	}
+	if strings.HasPrefix(arg, "-") {
+		return "", fmt.Errorf("unknown apply-codemod option: %s", arg)
+	}
+	return arg, nil
 }
 
 func parseSummaryCodemodApplyAction(args []string, state *summaryState) (summaryAction, bool, error) {
@@ -68,10 +132,11 @@ func parseSummaryCodemodApplyAction(args []string, state *summaryState) (summary
 		case "--allow-dirty":
 			action.allowDirty = true
 		default:
-			if strings.HasPrefix(arg, "-") {
-				return action, true, fmt.Errorf("unknown apply-codemod option: %s", arg)
+			dependency, err := summaryCodemodDependencyArgument(arg)
+			if err != nil {
+				return action, true, err
 			}
-			dependencyParts = append(dependencyParts, arg)
+			dependencyParts = append(dependencyParts, dependency)
 		}
 	}
 	if len(dependencyParts) > 0 {
@@ -174,7 +239,7 @@ func readSummaryBaselineFileOption(args []string, index int, action *summaryActi
 	})
 }
 
-func readSummaryBaselineScopedOption(args []string, index int, actual summaryActionKind, allowed summaryActionKind, assign func(string)) (int, bool, error) {
+func readSummaryBaselineScopedOption(args []string, index int, actual, allowed summaryActionKind, assign func(string)) (int, bool, error) {
 	if actual != allowed {
 		return index, true, fmt.Errorf("unknown %s option: %s", actual, args[index])
 	}
@@ -225,6 +290,7 @@ func (s *Summary) runSummaryCodemodApply(ctx context.Context, opts *Options, rep
 		TopN:       opts.TopN,
 		Language:   languageID,
 		AllowDirty: action.allowDirty,
+		Features:   opts.Features,
 	})
 	applyReport := findCodemodApplyReport(reportData, action.dependency)
 	if applyReport != nil && reportView != nil {
@@ -240,7 +306,7 @@ func (s *Summary) runSummaryCodemodApply(ctx context.Context, opts *Options, rep
 		}
 	}
 	if runErr != nil {
-		return writeSummaryActionMessage(s.Out, fmt.Sprintf("Codemod apply failed: %s\n", sanitizeTerminalString(runErr.Error())))
+		return reportSummaryActionFailure(s.Out, "Codemod apply failed", runErr)
 	}
 	return nil
 }
@@ -256,7 +322,7 @@ func (s *Summary) runSummaryBaselineSave(ctx context.Context, opts *Options, rep
 
 	reportData, savedPath, runErr := s.Actions.SaveBaseline(ctx, request)
 	if runErr != nil {
-		return writeSummaryActionMessage(s.Out, fmt.Sprintf("Baseline save failed: %s\n", sanitizeTerminalString(runErr.Error())))
+		return reportSummaryActionFailure(s.Out, "Baseline save failed", runErr)
 	}
 	if savedPath == "" {
 		savedPath = report.BaselineSnapshotPath(request.BaselineStorePath, displayKey)
@@ -275,7 +341,7 @@ func (s *Summary) runSummaryBaselineCompare(ctx context.Context, opts *Options, 
 	}
 	nextReportView, err := s.analyseSummaryView(ctx, nextOpts)
 	if err != nil {
-		return writeSummaryActionMessage(s.Out, fmt.Sprintf("Baseline compare failed: %s\n", sanitizeTerminalString(err.Error())))
+		return reportSummaryActionFailure(s.Out, "Baseline compare failed", err)
 	}
 	*opts = nextOpts
 	if reportView != nil {
@@ -308,6 +374,7 @@ func buildSummaryBaselineSaveRequest(opts Options, action summaryAction) (Baseli
 		BaselineStorePath: storePath,
 		BaselineKey:       key,
 		BaselineLabel:     label,
+		Features:          opts.Features,
 	}, displayKey, nil
 }
 

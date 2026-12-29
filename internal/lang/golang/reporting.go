@@ -9,6 +9,9 @@ import (
 )
 
 func buildRequestedGoDependencies(req language.Request, scan scanResult) ([]report.DependencyReport, []string) {
+	if normalizeDependencyID(req.Dependency) != "" {
+		req.TopN = 0
+	}
 	return shared.BuildRequestedDependenciesWithWeights(req, scan, normalizeDependencyID, buildDependencyReport, buildTopGoDependencies)
 }
 
@@ -28,15 +31,8 @@ func buildTopGoReports(topN int, dependencies []string, scan scanResult, weights
 }
 
 func buildDependencyReport(dependency string, scan scanResult) (report.DependencyReport, []string) {
-	stats := shared.BuildDependencyStats(dependency, goFileUsages(scan), normalizeDependencyID)
-	dep := report.DependencyReport{Language: "go", Name: dependency}
-	dep.UsedExportsCount = stats.UsedCount
-	dep.TotalExportsCount = stats.TotalCount
-	dep.UsedPercent = stats.UsedPercent
-	dep.EstimatedUnusedBytes = 0
-	dep.TopUsedSymbols = stats.TopSymbols
-	dep.UsedImports = stats.UsedImports
-	dep.UnusedImports = stats.UnusedImports
+	stats := shared.BuildDependencyStats(dependency, shared.FileUsages(scan.Files), normalizeDependencyID)
+	dep := shared.BuildDependencyReportFromStats(dependency, "go", stats)
 	dep.Provenance = buildGoDependencyProvenance(scan.DependencyProvenanceByDep[dependency])
 
 	warnings := dependencyWarnings(dependency, stats.HasImports)
@@ -94,7 +90,7 @@ func buildGoDependencyProvenance(info goDependencyProvenance) *report.Dependency
 	return &report.DependencyProvenance{
 		Source:     source,
 		Confidence: confidence,
-		Signals:    uniqueStrings(signals),
+		Signals:    shared.UniqueTrimmedStrings(signals),
 	}
 }
 
@@ -142,8 +138,4 @@ func appendDotImportRecommendation(recs []report.Recommendation, dep report.Depe
 		Message:   "Dot imports were detected; prefer package-qualified usage for clarity.",
 		Rationale: "Qualified imports preserve namespace clarity and improve static analysis precision.",
 	})
-}
-
-func goFileUsages(scan scanResult) []shared.FileUsage {
-	return shared.MapFileUsages(scan.Files, func(file fileScan) []shared.ImportRecord { return file.Imports }, func(file fileScan) map[string]int { return file.Usage })
 }

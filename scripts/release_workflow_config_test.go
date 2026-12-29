@@ -3,8 +3,10 @@ package scripts
 import (
 	"archive/tar"
 	"compress/gzip"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -25,6 +27,9 @@ var (
 	workflowGitHubCredentialContextPattern = regexp.MustCompile(`(?:^|[^a-z0-9_])github(?:\.token|\['token'\]|\.\*|\['\*'\])(?:$|[^a-z0-9_])`)
 	workflowBareGitHubContextPattern       = regexp.MustCompile(`(?:^|[^a-z0-9_])github(?:$|[^a-z0-9_.\[])`)
 )
+
+// Renovate tracks this independent expectation alongside the npm and workflow pins.
+const expectedMarketplaceVSCEVersion = "4.1.1"
 
 const workflowImplicitGitHubToken = "<implicit github.token>"
 
@@ -189,13 +194,12 @@ func TestReleasePleaseWritesRootChangelog(t *testing.T) {
 func TestReleaseWorkflowRefreshesVSCodeReleaseNotesOnReleasePleasePR(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 	preparation := workflowJobByName(t, workflow.Jobs, "prepare-release")
 	checkout := workflowStepByName(t, workflow.Jobs, "prepare-release", "Checkout release-please PR")
 	trustedTooling := workflowStepByName(t, workflow.Jobs, "prepare-release", "Checkout trusted release-notes tooling")
-	refresh := workflowStepByName(t, workflow.Jobs, "prepare-release", "Refresh VS Code extension release notes")
-	push := workflowStepByName(t, workflow.Jobs, "prepare-release", "Push refreshed VS Code extension release notes")
+	refresh := workflowStepByName(t, workflow.Jobs, "prepare-release", "Refresh release notes")
+	push := workflowStepByName(t, workflow.Jobs, "prepare-release", "Push refreshed release notes")
 
 	assertWorkflowStringValues(t, []workflowStringValue{
 		{label: "release notes checkout action", got: checkout.Uses, want: "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd"},
@@ -216,9 +220,10 @@ func TestReleaseWorkflowRefreshesVSCodeReleaseNotesOnReleasePleasePR(t *testing.
 		`grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$'`,
 		`python3 .trusted-release-notes-tooling/scripts/vscode_release_notes.py --repo "$GITHUB_WORKSPACE" --previous-tag "${previous_tag}" --date "$(date -u +%F)"`,
 		`python3 .trusted-release-notes-tooling/scripts/vscode_release_notes.py --repo "$GITHUB_WORKSPACE" --check`,
-		`git diff --quiet -- extensions/vscode-lopper/CHANGELOG.md`,
-		`git add extensions/vscode-lopper/CHANGELOG.md`,
-		`git commit -m "docs(vscode): refresh release notes"`,
+		`python3 .trusted-release-notes-tooling/scripts/release_build_notes.py --repo "$GITHUB_WORKSPACE" --previous-tag "${previous_tag}"`,
+		`git diff --quiet -- CHANGELOG.md extensions/vscode-lopper/CHANGELOG.md`,
+		`git add CHANGELOG.md extensions/vscode-lopper/CHANGELOG.md`,
+		`git commit -m "docs(release): refresh release notes"`,
 	})
 	assertWorkflowStepEnv(t, push, "release notes push", map[string]string{"PUSH_TOKEN": "${{ secrets.RELEASE_PLEASE_TOKEN || secrets.MAIN_SYNC_PAT || secrets.GITHUB_TOKEN }}", "RELEASE_PLEASE_PRS": "${{ steps.release.outputs.prs }}"})
 	assertWorkflowStepRunContainsAll(t, push, "release notes push", []string{
@@ -235,7 +240,7 @@ func TestReleaseWorkflowRefreshesVSCodeReleaseNotesOnReleasePleasePR(t *testing.
 	if strings.Contains(push.Run, `GIT_CONFIG_VALUE_4="AUTHORIZATION: basic ${auth_header}" \\`) {
 		t.Fatal("release notes push must not pass its authorization header through env argv")
 	}
-	assertWorkflowStepOrder(t, preparation, "Run release-please", "Checkout release-please PR", "Checkout trusted release-notes tooling", "Refresh VS Code extension release notes", "Push refreshed VS Code extension release notes", "Checkout release metadata")
+	assertWorkflowStepOrder(t, preparation, "Run release-please", "Checkout release-please PR", "Checkout trusted release-notes tooling", "Refresh release notes", "Push refreshed release notes", "Checkout release metadata")
 }
 
 func assertPreviewChangelogSection(t *testing.T, sections []releasePleaseChangelogSection) {
@@ -256,8 +261,7 @@ func assertPreviewChangelogSection(t *testing.T, sections []releasePleaseChangel
 func TestGraduateFeatureWorkflowTargetsCurrentSeries(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/graduate-feature.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/graduate-feature.yml")
 
 	milestone, ok := workflow.On.WorkflowDispatch.Inputs["milestone"]
 	if !ok {
@@ -287,8 +291,7 @@ func TestGraduateFeatureWorkflowTargetsCurrentSeries(t *testing.T) {
 func TestFeatureFlagEnforcementClassifiesPreviewPRs(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/feature-flag-enforcement.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/feature-flag-enforcement.yml")
 	checkout := workflowStepByName(t, workflow.Jobs, "enforce", "Checkout")
 	if checkout.With["fetch-depth"] != "0" {
 		t.Fatal("feature flag enforcement checkout must fetch complete base history for stale PRs")
@@ -383,8 +386,7 @@ func TestGraduateFeatureWorkflowCreatesTemplateCompatiblePRBody(t *testing.T) {
 func TestReleaseWorkflowPinsTrustedMainToWorkflowRevision(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	preparation := workflowJobByName(t, workflow.Jobs, "prepare-release")
 	if preparation.Outputs["trusted_main_sha"] != "${{ steps.trusted_main.outputs.trusted_main_sha }}" {
@@ -437,8 +439,7 @@ func TestReleaseWorkflowPinsTrustedMainToWorkflowRevision(t *testing.T) {
 func TestReleaseWorkflowManualDispatchUsesResolvedSourceRef(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	tag, ok := workflow.On.WorkflowDispatch.Inputs["tag"]
 	if !ok {
@@ -601,8 +602,7 @@ func TestReleaseWorkflowManualReleaseRequiresExistingReleaseAfterExplicit404(t *
 func TestReleaseWorkflowConfinesMainSyncPATToReleasePleaseAndTrustedFeatureHistoryPush(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	releasePlease := workflowStepByName(t, workflow.Jobs, "prepare-release", "Run release-please")
 	if got := releasePlease.With["token"]; got != "${{ secrets.RELEASE_PLEASE_TOKEN || secrets.MAIN_SYNC_PAT || secrets.GITHUB_TOKEN }}" {
@@ -627,19 +627,14 @@ func TestReleaseWorkflowBuildsVSIXFromFreshArtifactStaging(t *testing.T) {
 	t.Parallel()
 	const hardenedShell = "/usr/bin/env -u BASH_ENV -u ENV -u PROMPT_COMMAND -u PS4 -u SHELLOPTS -u BASHOPTS /bin/bash --noprofile --norc -euo pipefail {0}"
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	const jobName = "build-vscode-extension"
 	build := workflowJobByName(t, workflow.Jobs, jobName)
-	syncIndex := workflowStepIndexByName(t, workflow.Jobs, jobName, "Sync VS Code extension version")
-	resetIndex := workflowStepIndexByName(t, workflow.Jobs, jobName, "Reset VS Code extension artifact staging")
-	packageIndex := workflowStepIndexByName(t, workflow.Jobs, jobName, "Package VS Code extension")
-	validateIndex := workflowStepIndexByName(t, workflow.Jobs, jobName, "Validate VS Code extension artifact")
-	uploadIndex := workflowStepIndexByName(t, workflow.Jobs, jobName, "Upload VS Code extension artifact")
-	if resetIndex != syncIndex+1 || packageIndex != resetIndex+1 || validateIndex != packageIndex+1 || uploadIndex != validateIndex+1 {
-		t.Fatal("VS Code release packaging must sync, reset, package, validate, and upload in one contiguous sequence")
-	}
+	indices := assertWorkflowContiguousSteps(t, ".github/workflows/release.yml", workflow.Jobs, jobName,
+		"Sync VS Code extension version", "Reset VS Code extension artifact staging",
+		"Package VS Code extension", "Validate VS Code extension artifact", "Upload VS Code extension artifact")
+	syncIndex, resetIndex, packageIndex, validateIndex, uploadIndex := indices[0], indices[1], indices[2], indices[3], indices[4]
 
 	syncStep := build.Steps[syncIndex]
 	assertWorkflowStepRunContainsAll(t, syncStep, "VS Code extension version sync", []string{
@@ -703,8 +698,7 @@ func TestReleaseWorkflowPublishesFromFreshValidatedInputs(t *testing.T) {
 	t.Parallel()
 	const hardenedShell = "/usr/bin/env -u BASH_ENV -u ENV -u PROMPT_COMMAND -u PS4 -u SHELLOPTS -u BASHOPTS /bin/bash --noprofile --norc -euo pipefail {0}"
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	reportPreparation := workflowJobByName(t, workflow.Jobs, "prepare-release-feature-report")
 	assertWorkflowJobNeeds(t, reportPreparation, "release feature report preparation", workflowJobNeeds{"prepare-release", "verify-release-source-ci"})
@@ -868,7 +862,11 @@ func TestReleaseWorkflowPublishesFromFreshValidatedInputs(t *testing.T) {
 	})
 
 	publication := workflowJobByName(t, workflow.Jobs, "publish")
-	assertWorkflowJobPermissions(t, publication, "fresh release publication", map[string]string{"contents": "write"})
+	assertWorkflowJobPermissions(t, publication, "fresh release publication", map[string]string{
+		"attestations": "write",
+		"contents":     "write",
+		"id-token":     "write",
+	})
 	assertWorkflowJobEnvEmpty(t, publication, "fresh release publication")
 	validateStep := workflowStepByName(t, workflow.Jobs, "publish", "Validate release publication inputs")
 	assertWorkflowStringValues(t, []workflowStringValue{
@@ -913,8 +911,54 @@ func TestReleaseWorkflowPublishesFromFreshValidatedInputs(t *testing.T) {
 		`publication-inputs/dist/lopper_${tag}_darwin_amd64.tar.gz`,
 		`publication-inputs/dist/lopper_${tag}_darwin_arm64.tar.gz`,
 		`publication-inputs/dist/lopper-vscode-${tag#v}.vsix`,
+		`publication-inputs/dist/SHA256SUMS`,
+		`publication-inputs/dist/SHA256SUMS.bundle`,
 	})
 	assertWorkflowStepRunOmitsAll(t, uploadAssets, "explicit GitHub release asset upload", []string{"find publication-inputs/dist", "*.tar.gz", "*.zip", "*.vsix"})
+	assertWorkflowStepOrder(t, publication,
+		"Validate release publication inputs",
+		"Write release asset checksums",
+		"Write release provenance predicate",
+		"Attest release assets",
+		"Install Cosign",
+		"Sign release checksum manifest",
+		"Update GitHub Release notes",
+		"Upload GitHub Release assets",
+	)
+	checksums := workflowStepByName(t, workflow.Jobs, "publish", "Write release asset checksums")
+	assertWorkflowStepEnv(t, checksums, "published release checksums", map[string]string{
+		"PATH":        "/usr/bin:/bin",
+		"RELEASE_TAG": "${{ needs.prepare-release.outputs.tag }}",
+	})
+	assertWorkflowStepRunContainsAll(t, checksums, "published release checksums", []string{
+		`sha256sum "${sorted_assets[@]}" > SHA256SUMS`,
+		`sha256sum --check --strict SHA256SUMS`,
+		`"lopper-vscode-${version}.vsix"`,
+	})
+	assertWorkflowStepRunOmitsAll(t, checksums, "published release checksums", []string{"*.tar.gz", "*.zip", "*.vsix"})
+	attestAssets := workflowStepByName(t, workflow.Jobs, "publish", "Attest release assets")
+	assertWorkflowStringValues(t, []workflowStringValue{
+		{label: "release asset attestation action", got: attestAssets.Uses, want: "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"},
+		{label: "release asset attestation predicate", got: attestAssets.With["predicate-type"], want: "https://slsa.dev/provenance/v1"},
+		{label: "release asset attestation predicate path", got: attestAssets.With["predicate-path"], want: "${{ runner.temp }}/lopper-release-provenance.json"},
+	})
+	if strings.Contains(attestAssets.With["subject-path"], "*") {
+		t.Fatal("release asset attestation must list subjects explicitly")
+	}
+	assertTextContainsAll(t, attestAssets.With["subject-path"], "release asset attestation subjects", []string{
+		"publication-inputs/dist/SHA256SUMS",
+		"publication-inputs/dist/lopper_${{ needs.prepare-release.outputs.tag }}_linux_amd64.tar.gz",
+	})
+	cosignInstall := workflowStepByName(t, workflow.Jobs, "publish", "Install Cosign")
+	assertWorkflowStringValues(t, []workflowStringValue{
+		{label: "release cosign installer", got: cosignInstall.Uses, want: "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"},
+		{label: "release cosign version", got: cosignInstall.With["cosign-release"], want: "v3.1.6"},
+	})
+	signChecksums := workflowStepByName(t, workflow.Jobs, "publish", "Sign release checksum manifest")
+	assertWorkflowStepRunContainsAll(t, signChecksums, "release checksum signature", []string{
+		`cosign sign-blob --yes --bundle "${bundle}" "${checksums}"`,
+		`publication-inputs/dist/SHA256SUMS.bundle`,
+	})
 	assertReleasePublicationCredentialScope(t, publication)
 	assertReleasePublicationOmitsCheckoutAndCommands(t, publication)
 }
@@ -922,8 +966,7 @@ func TestReleaseWorkflowPublishesFromFreshValidatedInputs(t *testing.T) {
 func TestReleaseWorkflowUsesCanonicalPublicationManifestPaths(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	assembler := workflowStepByName(t, workflow.Jobs, "prepare-release-publication", "Stage bounded release publication inputs")
 	publisher := workflowStepByName(t, workflow.Jobs, "publish", "Validate release publication inputs")
@@ -972,8 +1015,7 @@ func TestRollingWorkflowPublishesFromFreshValidatedInputs(t *testing.T) {
 	t.Parallel()
 	const hardenedShell = "/usr/bin/env -u BASH_ENV -u ENV -u PROMPT_COMMAND -u PS4 -u SHELLOPTS -u BASHOPTS /bin/bash --noprofile --norc -euo pipefail {0}"
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/rolling.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/rolling.yml")
 
 	darwinProducer := workflowJobByName(t, workflow.Jobs, "build-darwin-amd64-rolling")
 	darwinCheckout := workflowStepByName(t, workflow.Jobs, "build-darwin-amd64-rolling", "Checkout rolling source")
@@ -1192,7 +1234,11 @@ func TestRollingWorkflowPublishesFromFreshValidatedInputs(t *testing.T) {
 
 	publication := workflowJobByName(t, workflow.Jobs, "publish-rolling")
 	assertWorkflowJobNeeds(t, publication, "rolling publication", workflowJobNeeds{"prepare-rolling", "prepare-rolling-publication"})
-	assertWorkflowJobPermissions(t, publication, "rolling publication", map[string]string{"contents": "write"})
+	assertWorkflowJobPermissions(t, publication, "rolling publication", map[string]string{
+		"attestations": "write",
+		"contents":     "write",
+		"id-token":     "write",
+	})
 	assertWorkflowJobEnvEmpty(t, publication, "rolling publication")
 	assertWorkflowStringValues(t, []workflowStringValue{{
 		label: "rolling publication tag output",
@@ -1201,7 +1247,16 @@ func TestRollingWorkflowPublishesFromFreshValidatedInputs(t *testing.T) {
 	}})
 	assertWorkflowJobOmitsCheckout(t, publication, "publish-rolling")
 	assertWorkflowJobStepRunsOmitAllFold(t, publication, "rolling publication", []string{"go run ./", "make ", "npm ", "npx ", "scripts/", "git "})
-	assertWorkflowStepOrder(t, publication, "Download rolling publication inputs", "Validate rolling publication inputs", "Publish rolling prerelease")
+	assertWorkflowStepOrder(t, publication,
+		"Download rolling publication inputs",
+		"Validate rolling publication inputs",
+		"Write rolling asset checksums",
+		"Write release provenance predicate",
+		"Attest rolling assets",
+		"Install Cosign",
+		"Sign rolling checksum manifest",
+		"Publish rolling prerelease",
+	)
 	downloadInputs := workflowStepByName(t, workflow.Jobs, "publish-rolling", "Download rolling publication inputs")
 	assertWorkflowStringValues(t, []workflowStringValue{
 		{label: "privileged rolling publication download name", got: downloadInputs.With["name"], want: "rolling-publication-inputs"},
@@ -1257,6 +1312,8 @@ func TestRollingWorkflowPublishesFromFreshValidatedInputs(t *testing.T) {
 		"rolling-publication-inputs/dist/lopper_${{ needs.prepare-rolling.outputs.tag }}_darwin_arm64.tar.gz",
 		"rolling-publication-inputs/dist/lopper_${{ needs.prepare-rolling.outputs.tag }}_source.tar.gz",
 		"rolling-publication-inputs/dist/lopper_${{ needs.prepare-rolling.outputs.tag }}_source.tar.gz.sha256",
+		"rolling-publication-inputs/dist/SHA256SUMS",
+		"rolling-publication-inputs/dist/SHA256SUMS.bundle",
 	}
 	if got := strings.Split(strings.TrimSpace(publishStep.With["files"]), "\n"); !slices.Equal(got, wantPublishedAssets) {
 		t.Fatalf("rolling published assets = %#v", got)
@@ -1273,9 +1330,11 @@ func TestReleaseWorkflowScopesPublicationSecretsToNamedSteps(t *testing.T) {
 	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
 
 	want := []string{
+		"jobs.verify-release-source-ci.secrets.SONAR_TOKEN=${{ secrets.SONAR_TOKEN }}",
+		"jobs.orchestrate-release.secrets.SONAR_TOKEN=${{ secrets.SONAR_TOKEN }}",
 		"jobs.prepare-release.steps.Run release-please#1.with.token=${{ secrets.RELEASE_PLEASE_TOKEN || secrets.MAIN_SYNC_PAT || secrets.GITHUB_TOKEN }}",
 		"jobs.prepare-release.steps.Checkout release-please PR#1.with.token=${{ secrets.RELEASE_PLEASE_TOKEN || secrets.MAIN_SYNC_PAT || secrets.GITHUB_TOKEN }}",
-		"jobs.prepare-release.steps.Push refreshed VS Code extension release notes#1.env.PUSH_TOKEN=${{ secrets.RELEASE_PLEASE_TOKEN || secrets.MAIN_SYNC_PAT || secrets.GITHUB_TOKEN }}",
+		"jobs.prepare-release.steps.Push refreshed release notes#1.env.PUSH_TOKEN=${{ secrets.RELEASE_PLEASE_TOKEN || secrets.MAIN_SYNC_PAT || secrets.GITHUB_TOKEN }}",
 		"jobs.prepare-release.steps.Checkout release metadata#1.with.token=${{ secrets.GITHUB_TOKEN }}",
 		"jobs.prepare-release.steps.Prepare manual release#1.env.GH_TOKEN=${{ secrets.RELEASE_PLEASE_TOKEN || secrets.GITHUB_TOKEN }}",
 		"jobs.prepare-marketplace-toolchain.steps.Detect Marketplace token#1.env.VSCE_PUBLISH=${{ secrets.VSCE_PUBLISH }}",
@@ -1323,7 +1382,9 @@ func TestReleaseWorkflowScopesPublicationSecretsToNamedSteps(t *testing.T) {
 		"jobs.publish-marketplace.steps.Download Marketplace toolchain#1.uses",
 		"jobs.publish-marketplace.steps.Download release publication inputs#1.uses",
 		"jobs.publish-marketplace.steps.Setup Node for Marketplace tooling#1.uses",
+		"jobs.publish.steps.Attest release assets#1.uses",
 		"jobs.publish.steps.Download release publication inputs#1.uses",
+		"jobs.publish.steps.Install Cosign#1.uses",
 		"jobs.push-feature-release-history.steps.Download prepared trusted feature history worktree#1.uses",
 		"jobs.validate-homebrew-tap.steps.Set up Homebrew#1.uses",
 	}
@@ -1574,8 +1635,7 @@ func workflowExpressionReferencesCredential(expression string) bool {
 func TestReleaseWorkflowDownloadsReleaseArtifactsByExactName(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	expectedArtifacts := map[string]string{
 		"Download feature flag release report":         "stable-feature-report",
@@ -1597,6 +1657,13 @@ func TestReleaseWorkflowDownloadsReleaseArtifactsByExactName(t *testing.T) {
 	}
 }
 
+func validateMarketplaceToolingPin(version, integrity, expectedVersion string) error {
+	if version != expectedVersion || !strings.HasPrefix(integrity, "sha512-") || len(integrity) == len("sha512-") {
+		return fmt.Errorf("locked Marketplace tool = version %q, integrity %q; want %s with SHA-512 integrity", version, integrity, expectedVersion)
+	}
+	return nil
+}
+
 func TestReleaseWorkflowPreparesIntegrityBoundMarketplaceTooling(t *testing.T) {
 	t.Parallel()
 
@@ -1611,12 +1678,11 @@ func TestReleaseWorkflowPreparesIntegrityBoundMarketplaceTooling(t *testing.T) {
 	if !ok {
 		t.Fatal("VS Code extension lockfile must contain node_modules/@vscode/vsce")
 	}
-	if vsce.Version != "3.9.2" || !strings.HasPrefix(vsce.Integrity, "sha512-") {
-		t.Fatalf("locked Marketplace tool = version %q, integrity %q", vsce.Version, vsce.Integrity)
+	if err := validateMarketplaceToolingPin(vsce.Version, vsce.Integrity, expectedMarketplaceVSCEVersion); err != nil {
+		t.Fatal(err)
 	}
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	preparation := workflowJobByName(t, workflow.Jobs, "prepare-marketplace-toolchain")
 	assertWorkflowJobNeeds(t, preparation, "Marketplace tooling preparation", workflowJobNeeds{"prepare-release"})
@@ -1641,7 +1707,7 @@ func TestReleaseWorkflowPreparesIntegrityBoundMarketplaceTooling(t *testing.T) {
 	assertWorkflowStringValues(t, []workflowStringValue{
 		{label: "trusted Marketplace checkout ref", got: checkoutStep.With["ref"], want: "${{ needs.prepare-release.outputs.trusted_main_sha }}"},
 		{label: "trusted Marketplace checkout path", got: checkoutStep.With["path"], want: ""},
-		{label: "Marketplace tooling Node version", got: setupStep.With["node-version"], want: "24"},
+		{label: "Marketplace tooling Node version", got: setupStep.With["node-version"], want: "26"},
 	})
 
 	lockStep := workflowStepByName(t, workflow.Jobs, "prepare-marketplace-toolchain", "Validate Marketplace tooling lockfile")
@@ -1649,9 +1715,15 @@ func TestReleaseWorkflowPreparesIntegrityBoundMarketplaceTooling(t *testing.T) {
 		`lockfile="extensions/vscode-lopper/package-lock.json"`,
 		`vsce_version="$(jq -er '.packages["node_modules/@vscode/vsce"].version' "${lockfile}")"`,
 		`vsce_integrity="$(jq -er '.packages["node_modules/@vscode/vsce"].integrity' "${lockfile}")"`,
-		`if [ "${vsce_version}" != "3.9.2" ]; then`,
+		fmt.Sprintf(`if [ "${vsce_version}" != %q ]; then`, expectedMarketplaceVSCEVersion),
 		`case "${vsce_integrity}" in`,
 		`sha512-?*)`,
+	})
+
+	validateStep := workflowStepByName(t, workflow.Jobs, "publish-marketplace", "Validate Marketplace publication inputs")
+	assertWorkflowStepRunContainsAll(t, validateStep, "Marketplace publication tool version checks", []string{
+		fmt.Sprintf(`jq -e '.packages["node_modules/@vscode/vsce"] | .version == %q and (.integrity | startswith("sha512-"))' "${toolchain_dir}/package-lock.json"`, expectedMarketplaceVSCEVersion),
+		fmt.Sprintf(`jq -e '.version == %q' "${toolchain_dir}/node_modules/@vscode/vsce/package.json"`, expectedMarketplaceVSCEVersion),
 	})
 
 	prepareStep := workflowStepByName(t, workflow.Jobs, "prepare-marketplace-toolchain", "Prepare integrity-bound Marketplace toolchain")
@@ -1742,8 +1814,7 @@ func assertMarketplacePreparationGate(t *testing.T, preparation workflowJobConfi
 func TestReleaseWorkflowPublishesMarketplaceFromValidatedArtifacts(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	marketplace := workflowJobByName(t, workflow.Jobs, "publish-marketplace")
 	assertWorkflowJobPermissions(t, marketplace, "Marketplace publication", nil)
@@ -1860,8 +1931,7 @@ func TestReleaseWorkflowPublishesMarketplaceFromValidatedArtifacts(t *testing.T)
 func TestMarketplaceToolchainValidatorAcceptsTrustedArchiveShape(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 	validate := workflowStepByName(t, workflow.Jobs, "publish-marketplace", "Validate Marketplace publication inputs")
 	validator := embeddedPythonScript(t, validate.Run, `python3 - "${archive_file}" <<'PY'`)
 	archivePath := writeTarFixture(t, []tarFixtureMember{
@@ -1886,8 +1956,7 @@ func TestMarketplaceToolchainValidatorAcceptsTrustedArchiveShape(t *testing.T) {
 func TestMarketplaceToolchainValidatorRejectsManifestRootShapes(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 	validate := workflowStepByName(t, workflow.Jobs, "publish-marketplace", "Validate Marketplace publication inputs")
 	validator := embeddedPythonScript(t, validate.Run, `python3 - "${archive_file}" <<'PY'`)
 	fixtures := []tarValidatorFixture{
@@ -1917,8 +1986,7 @@ func TestMarketplaceToolchainValidatorRejectsManifestRootShapes(t *testing.T) {
 func TestFeatureHistoryWorktreeValidatorAcceptsHiddenGitArchiveShape(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 	validate := workflowStepByName(t, workflow.Jobs, "push-feature-release-history", "Validate prepared trusted feature history worktree")
 	validator := embeddedPythonScript(t, validate.Run, `python3 - "${archive_file}" <<'PY'`)
 	archivePath := writeTarFixture(t, []tarFixtureMember{
@@ -1936,8 +2004,7 @@ func TestFeatureHistoryWorktreeValidatorAcceptsHiddenGitArchiveShape(t *testing.
 func TestTarValidatorsRejectNoncanonicalMemberForms(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 	marketplaceStep := workflowStepByName(t, workflow.Jobs, "publish-marketplace", "Validate Marketplace publication inputs")
 	featureHistoryStep := workflowStepByName(t, workflow.Jobs, "push-feature-release-history", "Validate prepared trusted feature history worktree")
 
@@ -1976,8 +2043,7 @@ func TestTarValidatorsRejectNoncanonicalMemberForms(t *testing.T) {
 func TestReleaseWorkflowFailsClosedWhenConfiguredMarketplaceTokenDisappears(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	publishStep := workflowStepByName(t, workflow.Jobs, "publish-marketplace", "Publish VS Code extension to Marketplace")
 	cmd := exec.Command("bash", "-c", publishStep.Run)
@@ -2087,8 +2153,7 @@ func marketplaceTokenBindingsInStep(t *testing.T, jobName string, step workflowS
 func TestReleaseWorkflowPublishesMarketplaceAfterGitHubReleaseBoundary(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	marketplace := workflowJobByName(t, workflow.Jobs, "publish-marketplace")
 	assertWorkflowJobNeeds(t, marketplace, "Marketplace publication", workflowJobNeeds{"prepare-release", "publish", "prepare-release-publication", "prepare-marketplace-toolchain"})
@@ -2103,8 +2168,7 @@ func TestReleaseWorkflowPublishesMarketplaceAfterGitHubReleaseBoundary(t *testin
 func TestReleaseWorkflowFinalizesStableReleaseAfterMarketplace(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	publish := workflowJobByName(t, workflow.Jobs, "publish")
 	workflowJobByName(t, workflow.Jobs, "publish-marketplace")
@@ -2141,8 +2205,7 @@ func TestReleaseWorkflowFinalizesStableReleaseAfterMarketplace(t *testing.T) {
 func TestReleaseWorkflowPublishesActionFloatingTags(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	job := workflowJobByName(t, workflow.Jobs, "finalize-release")
 	assertWorkflowJobNeeds(t, job, "action floating tag job", workflowJobNeeds{"prepare-release", "publish", "publish-marketplace"})
@@ -2235,8 +2298,7 @@ func TestReleaseWorkflowPublishesActionFloatingTags(t *testing.T) {
 func TestReleaseWorkflowHomebrewUsesGatedThreeJobGraph(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 	workflowText := readConfig(t, ".github/workflows/release.yml")
 
 	gate := workflowJobByName(t, workflow.Jobs, "homebrew-tap-token-gate")
@@ -2275,8 +2337,7 @@ func TestReleaseWorkflowHomebrewUsesGatedThreeJobGraph(t *testing.T) {
 func TestReleaseWorkflowHomebrewValidationIsTokenlessAndImmutable(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 	validation := workflow.Jobs["validate-homebrew-tap"]
 	assertWorkflowJobOmitsText(t, validation, "HOMEBREW_TAP_TOKEN", "tap validation job must not receive the tap token")
 	assertWorkflowJobOmitsText(t, validation, "secrets.", "tap validation job must use only public read-only inputs")
@@ -2336,8 +2397,7 @@ func TestReleaseWorkflowHomebrewValidationIsTokenlessAndImmutable(t *testing.T) 
 func TestReleaseWorkflowHomebrewPublicationUsesFreshCredentialScopedClone(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 	publication := workflow.Jobs["update-homebrew-tap"]
 	if publication.Env["SOURCE_SHA"] != "${{ needs.prepare-release.outputs.sha }}" {
 		t.Fatalf("tap publication SOURCE_SHA = %q", publication.Env["SOURCE_SHA"])
@@ -2405,7 +2465,7 @@ func TestReleaseWorkflowHomebrewPublicationUsesFreshCredentialScopedClone(t *tes
 	}
 }
 
-func assertWorkflowJobOmitsText(t *testing.T, job workflowJobConfig, forbidden string, message string) {
+func assertWorkflowJobOmitsText(t *testing.T, job workflowJobConfig, forbidden, message string) {
 	t.Helper()
 
 	data, err := yaml.Marshal(job)
@@ -2420,8 +2480,7 @@ func assertWorkflowJobOmitsText(t *testing.T, job workflowJobConfig, forbidden s
 func TestReleaseWorkflowTransportsFeatureHistoryPatchAcrossJobs(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	preparation := workflowJobByName(t, workflow.Jobs, "prepare-feature-release-history")
 	assertWorkflowJobNeeds(t, preparation, "feature history preparation", workflowJobNeeds{"prepare-release", "finalize-release"})
@@ -2523,8 +2582,7 @@ func TestReleaseWorkflowTransportsFeatureHistoryPatchAcrossJobs(t *testing.T) {
 func TestReleaseWorkflowSkipsPrereleaseFeatureHistoryBeforeStamping(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	stampStep := workflowStepByName(t, workflow.Jobs, "prepare-feature-release-history", "Stamp first stable release history")
 	runnerTemp := t.TempDir()
@@ -2533,9 +2591,7 @@ func TestReleaseWorkflowSkipsPrereleaseFeatureHistoryBeforeStamping(t *testing.T
 		"printf 'featureflag invoked for %s\\n' \"$*\" >&2\n" +
 		"printf '%s\\n' \"$*\" > \"$FEATUREFLAG_INVOCATION\"\n" +
 		"exit 99\n"
-	if err := os.WriteFile(filepath.Join(runnerTemp, "featureflag"), []byte(featureFlagStub), 0o755); err != nil {
-		t.Fatalf("write featureflag stub: %v", err)
-	}
+	writeFileMode(t, filepath.Join(runnerTemp, "featureflag"), featureFlagStub, 0o755)
 
 	githubOutput := filepath.Join(runnerTemp, "github-output")
 	cmd := exec.Command("bash", "-c", stampStep.Run)
@@ -2585,8 +2641,7 @@ func TestReleaseWorkflowSkipsPrereleaseFeatureHistoryBeforeStamping(t *testing.T
 func TestReleaseWorkflowPushesFeatureHistoryFromFreshValidatedCommit(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	prepareStep := workflowStepByName(t, workflow.Jobs, "prepare-feature-release-history-push", "Prepare trusted feature history commit")
 	if prepareStep.Shell != "/usr/bin/env -u BASH_ENV -u ENV -u PROMPT_COMMAND -u PS4 -u SHELLOPTS -u BASHOPTS /bin/bash --noprofile --norc -euo pipefail {0}" {
@@ -2683,8 +2738,7 @@ func TestReleaseWorkflowPushesFeatureHistoryFromFreshValidatedCommit(t *testing.
 func TestReleaseWorkflowSplitsFeatureHistoryPreparationFromTokenedPush(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release.yml")
 
 	preparation := workflowJobByName(t, workflow.Jobs, "prepare-feature-release-history-push")
 	assertWorkflowJobNeeds(t, preparation, "feature history push preparation", workflowJobNeeds{"prepare-release", "prepare-feature-release-history"})
@@ -2775,40 +2829,347 @@ func TestReleaseWorkflowManualReleaseVerifiesExistingTagsViaGitHubAPI(t *testing
 	}
 }
 
-func TestRenovateDoesNotAutomergeMajorUpdates(t *testing.T) {
+type renovateReviewRule struct {
+	MatchPackageNames []string `json:"matchPackageNames"`
+	MatchUpdateTypes  []string `json:"matchUpdateTypes"`
+	Enabled           *bool    `json:"enabled"`
+	Automerge         *bool    `json:"automerge"`
+}
+
+func TestRenovateRequiresHumanReviewForAllUpdates(t *testing.T) {
 	t.Parallel()
 
 	var config struct {
-		PackageRules []struct {
-			MatchUpdateTypes []string `json:"matchUpdateTypes"`
-			Automerge        *bool    `json:"automerge"`
-		} `json:"packageRules"`
+		Enabled           *bool                `json:"enabled"`
+		Automerge         *bool                `json:"automerge"`
+		PlatformAutomerge *bool                `json:"platformAutomerge"`
+		PackageRules      []renovateReviewRule `json:"packageRules"`
 	}
 	readJSONConfig(t, "renovate.json", &config)
 
-	automergeByUpdateType := map[string][]bool{}
-	for _, rule := range config.PackageRules {
-		if rule.Automerge == nil {
-			continue
-		}
-		for _, updateType := range rule.MatchUpdateTypes {
-			automergeByUpdateType[updateType] = append(automergeByUpdateType[updateType], *rule.Automerge)
-		}
+	assertRenovateGlobalReviewSettings(t, config.Enabled, config.Automerge, config.PlatformAutomerge)
+
+	var updateConfig map[string]json.RawMessage
+	readJSONConfig(t, "renovate.json", &updateConfig)
+	if err := validateRenovateUpdateTypeReviewSettings(updateConfig); err != nil {
+		t.Fatal(err)
 	}
 
-	for _, enabled := range automergeByUpdateType["major"] {
-		if enabled {
-			t.Fatal("major updates must not be covered by an automerge=true Renovate rule")
+	var matcherConfig struct {
+		PackageRules []map[string]json.RawMessage `json:"packageRules"`
+	}
+	readJSONConfig(t, "renovate.json", &matcherConfig)
+
+	if err := validateRenovatePackageRules(config.PackageRules, matcherConfig.PackageRules); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Renovate's hosted app is not version-pinned in this repository. These are the
+// update-specific and vulnerability-alert object blocks in its public schema:
+// https://docs.renovatebot.com/renovate-schema.json
+// matchUpdateTypes also supports "bump", but there is no top-level bump block.
+var renovateUpdateTypeBlocks = []string{
+	"major", "minor", "patch", "pin", "digest", "pinDigest",
+	"rollback", "replacement", "lockFileMaintenance", "vulnerabilityAlerts",
+}
+
+func validateRenovateUpdateTypeReviewSettings(config map[string]json.RawMessage) error {
+	for _, updateType := range renovateUpdateTypeBlocks {
+		raw, exists := config[updateType]
+		if !exists {
+			continue
+		}
+		if err := validateRenovateUpdateTypeBlock(updateType, raw); err != nil {
+			return err
 		}
 	}
-	if !hasAutomerge(automergeByUpdateType["major"], false) {
-		t.Fatal("major updates should have an explicit automerge=false Renovate rule")
+	return nil
+}
+
+func validateRenovateUpdateTypeBlock(updateType string, raw json.RawMessage) error {
+	if strings.TrimSpace(string(raw)) == "null" {
+		return fmt.Errorf("renovate %s review settings must be an object", updateType)
 	}
-	for _, updateType := range []string{"minor", "patch"} {
-		if !hasAutomerge(automergeByUpdateType[updateType], true) {
-			t.Fatalf("%s updates should retain Renovate automerge=true", updateType)
+	var rawSettings map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawSettings); err != nil {
+		return fmt.Errorf("renovate %s review settings: %w", updateType, err)
+	}
+	for _, key := range []string{"enabled", "automerge"} {
+		if err := validateRenovateBooleanSetting(updateType, key, rawSettings[key]); err != nil {
+			return err
 		}
 	}
+	var settings struct {
+		Enabled   *bool           `json:"enabled"`
+		Automerge *bool           `json:"automerge"`
+		Extends   json.RawMessage `json:"extends"`
+	}
+	if err := json.Unmarshal(raw, &settings); err != nil {
+		return fmt.Errorf("renovate %s review settings: %w", updateType, err)
+	}
+	if len(settings.Extends) > 0 {
+		return fmt.Errorf("renovate %s updates must not import review-setting presets with extends", updateType)
+	}
+	if settings.Enabled != nil && !*settings.Enabled {
+		return fmt.Errorf("renovate %s updates must not disable dependency update PR creation", updateType)
+	}
+	if settings.Automerge != nil && *settings.Automerge {
+		return fmt.Errorf("renovate %s updates must not enable unattended automerge", updateType)
+	}
+	return nil
+}
+
+func validateRenovateBooleanSetting(updateType, key string, raw json.RawMessage) error {
+	if len(raw) > 0 && strings.TrimSpace(string(raw)) == "null" {
+		return fmt.Errorf("renovate %s %s must be a boolean", updateType, key)
+	}
+	return nil
+}
+
+func TestRenovateUpdateTypeReviewSettings(t *testing.T) {
+	t.Parallel()
+
+	for _, updateType := range renovateUpdateTypeBlocks {
+		assertRenovateUpdateTypeReviewSettings(t, updateType)
+	}
+}
+
+func assertRenovateUpdateTypeReviewSettings(t *testing.T, updateType string) {
+	t.Helper()
+
+	for _, tc := range []struct {
+		name    string
+		block   string
+		wantErr bool
+	}{
+		{name: "absent"},
+		{name: "no override", block: `{}`},
+		{name: "explicitly enabled", block: `{"enabled":true}`},
+		{name: "null enabled", block: `{"enabled":null}`, wantErr: true},
+		{name: "disabled update type", block: `{"enabled":false}`, wantErr: true},
+		{name: "invalid enabled", block: `{"enabled":"false"}`, wantErr: true},
+		{name: "preset can override review settings", block: `{"extends":[":automergeMinor"]}`, wantErr: true},
+		{name: "explicit review", block: `{"automerge":false}`},
+		{name: "null automerge", block: `{"automerge":null}`, wantErr: true},
+		{name: "unattended merge", block: `{"automerge":true}`, wantErr: true},
+		{name: "invalid automerge", block: `{"automerge":"true"}`, wantErr: true},
+		{name: "null block", block: `null`, wantErr: true},
+		{name: "invalid block", block: `true`, wantErr: true},
+	} {
+		t.Run(updateType+"/"+tc.name, func(t *testing.T) {
+			config := map[string]json.RawMessage{}
+			if tc.block != "" {
+				config[updateType] = json.RawMessage(tc.block)
+			}
+			err := validateRenovateUpdateTypeReviewSettings(config)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("validateRenovateUpdateTypeReviewSettings() = %v, want error %t", err, tc.wantErr)
+			}
+			if err != nil && !strings.Contains(err.Error(), updateType) {
+				t.Fatalf("error must identify update type %q: %v", updateType, err)
+			}
+		})
+	}
+}
+
+func assertRenovateGlobalReviewSettings(t *testing.T, enabled, automerge, platformAutomerge *bool) {
+	t.Helper()
+
+	if enabled != nil && !*enabled {
+		t.Fatal("Renovate must not globally disable dependency update PR creation")
+	}
+	if automerge != nil && *automerge {
+		t.Fatal("Renovate must not enable global unattended automerge")
+	}
+	if platformAutomerge == nil || *platformAutomerge {
+		t.Fatal("Renovate platformAutomerge must be explicitly disabled so dependency updates require human review")
+	}
+}
+
+func validateRenovatePackageRules(rules []renovateReviewRule, rawRules []map[string]json.RawMessage) error {
+	if len(rules) != len(rawRules) {
+		return errors.New("renovate package rule metadata is inconsistent")
+	}
+	hasCatchAllReviewRule := false
+	for index, rule := range rules {
+		if rule.Enabled != nil && !*rule.Enabled {
+			return fmt.Errorf("renovate rule for packages %v must not disable dependency update PR creation", rule.MatchPackageNames)
+		}
+		if rule.Automerge != nil && *rule.Automerge {
+			return fmt.Errorf("renovate rule for packages %v and update types %v must not enable unattended automerge", rule.MatchPackageNames, rule.MatchUpdateTypes)
+		}
+		if renovateRuleHasRuleLevelExtends(rawRules[index]) {
+			return fmt.Errorf("renovate package rule for packages %v must not use extends", rule.MatchPackageNames)
+		}
+		if renovateRuleRequiresHumanReview(rule, rawRules[index]) {
+			hasCatchAllReviewRule = true
+		}
+	}
+	if !hasCatchAllReviewRule {
+		return errors.New("renovate must include a catch-all automerge=false rule to override inherited automerge settings")
+	}
+	return nil
+}
+
+func renovateRuleRequiresHumanReview(rule renovateReviewRule, rawRule map[string]json.RawMessage) bool {
+	return len(rule.MatchPackageNames) == 1 && rule.MatchPackageNames[0] == "*" &&
+		rule.Automerge != nil && !*rule.Automerge && !renovateRuleHasNarrowingMatcher(rawRule) && !renovateRuleHasRuleLevelExtends(rawRule)
+}
+
+func renovateRuleHasRuleLevelExtends(rule map[string]json.RawMessage) bool {
+	_, hasExtends := rule["extends"]
+	return hasExtends
+}
+
+var renovateLegacyNarrowingMatchers = map[string]struct{}{
+	"paths":             {},
+	"languages":         {},
+	"baseBranchList":    {},
+	"managers":          {},
+	"datasources":       {},
+	"depTypeList":       {},
+	"packageNames":      {},
+	"packagePatterns":   {},
+	"sourceUrlPrefixes": {},
+	"updateTypes":       {},
+}
+
+func renovateRuleHasNarrowingMatcher(rule map[string]json.RawMessage) bool {
+	for key := range rule {
+		if (strings.HasPrefix(key, "match") && key != "matchPackageNames") || strings.HasPrefix(key, "exclude") {
+			return true
+		}
+		if _, isLegacyMatcher := renovateLegacyNarrowingMatchers[key]; isLegacyMatcher {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRenovateCatchAllReviewRuleRejectsNarrowingMatchers(t *testing.T) {
+	t.Parallel()
+
+	for matcher := range renovateLegacyNarrowingMatchers {
+		t.Run(matcher, func(t *testing.T) {
+			assertRenovateMatcherNarrowsCatchAllRule(t, matcher)
+		})
+	}
+	for _, matcher := range renovateGenericNarrowingMatchers {
+		t.Run(matcher, func(t *testing.T) { assertRenovateMatcherNarrowsCatchAllRule(t, matcher) })
+	}
+}
+
+func TestRenovatePackageRulesRejectRuleLevelExtends(t *testing.T) {
+	t.Parallel()
+
+	automerge := false
+	rules := []renovateReviewRule{
+		{MatchPackageNames: []string{"*"}, Automerge: &automerge},
+		{MatchPackageNames: []string{"minor"}},
+	}
+	rawRules := []map[string]json.RawMessage{
+		{"matchPackageNames": json.RawMessage(`["*"]`), "automerge": json.RawMessage(`false`)},
+		{"matchPackageNames": json.RawMessage(`["minor"]`), "extends": json.RawMessage(`[":automergeMinor"]`)},
+	}
+	if err := validateRenovatePackageRules(rules, rawRules); err == nil || !strings.Contains(err.Error(), "must not use extends") {
+		t.Fatalf("package rule preset = %v, want rule-level extends rejection", err)
+	}
+}
+
+var renovateGenericNarrowingMatchers = []string{
+	"matchManagers",
+	"matchFileNames",
+	"excludePackageNames",
+}
+
+func assertRenovateMatcherNarrowsCatchAllRule(t *testing.T, matcher string) {
+	t.Helper()
+	rawRule := map[string]json.RawMessage{
+		"matchPackageNames": json.RawMessage(`["*"]`),
+		"automerge":         json.RawMessage(`false`),
+		matcher:             json.RawMessage(`["hostile"]`),
+	}
+	if !renovateRuleHasNarrowingMatcher(rawRule) {
+		t.Fatalf("%s matcher must prevent a catch-all review rule", matcher)
+	}
+	automerge := false
+	rules := []renovateReviewRule{{MatchPackageNames: []string{"*"}, Automerge: &automerge}}
+	if err := validateRenovatePackageRules(rules, []map[string]json.RawMessage{rawRule}); err == nil || !strings.Contains(err.Error(), "must include a catch-all") {
+		t.Fatalf("%s matcher validation = %v, want catch-all rejection", matcher, err)
+	}
+}
+
+func TestRenovateKeepsMarketplaceToolingAligned(t *testing.T) {
+	t.Parallel()
+
+	var config struct {
+		CustomManagers []struct {
+			CustomType          string   `json:"customType"`
+			ManagerFilePatterns []string `json:"managerFilePatterns"`
+			MatchStrings        []string `json:"matchStrings"`
+			DatasourceTemplate  string   `json:"datasourceTemplate"`
+			DepNameTemplate     string   `json:"depNameTemplate"`
+			VersioningTemplate  string   `json:"versioningTemplate"`
+		} `json:"customManagers"`
+		PackageRules []struct {
+			MatchManagers     []string `json:"matchManagers"`
+			MatchPackageNames []string `json:"matchPackageNames"`
+			GroupName         string   `json:"groupName"`
+			RangeStrategy     string   `json:"rangeStrategy"`
+		} `json:"packageRules"`
+	}
+	readJSONConfig(t, "renovate.json", &config)
+	var lockfile struct {
+		Packages map[string]struct {
+			Version string `json:"version"`
+		} `json:"packages"`
+	}
+	readJSONConfig(t, "extensions/vscode-lopper/package-lock.json", &lockfile)
+	version := lockfile.Packages["node_modules/@vscode/vsce"].Version
+	workflow, err := os.ReadFile(repoPath(t, ".github/workflows/release.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches := 0
+	for _, manager := range config.CustomManagers {
+		if manager.DepNameTemplate != "@vscode/vsce" || !slices.Contains(manager.ManagerFilePatterns, `/^\.github/workflows/release\.yml$/`) {
+			continue
+		}
+		if manager.CustomType != "regex" || manager.DatasourceTemplate != "npm" || manager.VersioningTemplate != "npm" {
+			t.Fatal("VSCE workflow pins must use the npm regex manager")
+		}
+		if !slices.Contains(manager.ManagerFilePatterns, `/^\.github/workflows/release\.yml$/`) {
+			t.Fatal("VSCE manager must target the release workflow")
+		}
+		matches += assertRenovateVSCEPatterns(t, manager.MatchStrings, string(workflow), version)
+	}
+	if matches != 4 {
+		t.Fatalf("Renovate tracks %d VSCE workflow pins, want 4", matches)
+	}
+	for _, rule := range config.PackageRules {
+		if slices.Contains(rule.MatchPackageNames, "@vscode/vsce") && slices.Contains(rule.MatchManagers, "npm") && slices.Contains(rule.MatchManagers, "custom.regex") && rule.GroupName != "" && rule.RangeStrategy == "bump" {
+			return
+		}
+	}
+	t.Fatal("VSCE npm and workflow updates must share a group and bump the package range")
+}
+
+func assertRenovateVSCEPatterns(t *testing.T, patterns []string, workflow, version string) int {
+	t.Helper()
+	matches := 0
+	for _, pattern := range patterns {
+		re := regexp.MustCompile(pattern)
+		found := re.FindAllStringSubmatch(workflow, -1)
+		if len(found) != 1 {
+			t.Fatalf("VSCE pattern %q matched %d pins, want 1", pattern, len(found))
+		}
+		if got := found[0][re.SubexpIndex("currentValue")]; got != version {
+			t.Fatalf("Renovate captured VSCE %q, want locked version %q", got, version)
+		}
+		matches += len(found)
+	}
+	return matches
 }
 
 func TestRenovateTidiesGoModuleUpdates(t *testing.T) {
@@ -2827,7 +3188,37 @@ func TestRenovateTidiesGoModuleUpdates(t *testing.T) {
 			return
 		}
 	}
-	t.Fatal("Go module updates must run gomodTidy before CI and automerge")
+	t.Fatal("Go module updates must run gomodTidy before CI and human review")
+}
+
+func TestRenovatePRsAreExemptFromMetadataValidation(t *testing.T) {
+	t.Parallel()
+
+	var config struct {
+		Labels            []string `json:"labels"`
+		PlatformAutomerge *bool    `json:"platformAutomerge"`
+	}
+	readJSONConfig(t, "renovate.json", &config)
+
+	if !slices.Contains(config.Labels, "dependencies") {
+		t.Fatalf("Renovate PR labels = %v, want dependencies", config.Labels)
+	}
+	if config.PlatformAutomerge == nil || *config.PlatformAutomerge {
+		t.Fatal("Renovate platformAutomerge must remain explicitly disabled so dependency updates require human review")
+	}
+
+	var fields map[string]json.RawMessage
+	readJSONConfig(t, "renovate.json", &fields)
+	if _, ok := fields["prBodyTemplate"]; ok {
+		t.Fatal("Renovate must not carry a human PR metadata body template")
+	}
+
+	var workflow workflowConfig
+	readYAMLConfig(t, ".github/workflows/pr-metadata.yml", &workflow)
+	validate := workflowJobByName(t, workflow.Jobs, "validate")
+	if got, want := validate.If, "${{ github.event.pull_request.user.login != 'renovate[bot]' }}"; got != want {
+		t.Fatalf("pr metadata validation job condition = %q, want %q", got, want)
+	}
 }
 
 func TestDarwinReleaseJobsAssertHostArchitecture(t *testing.T) {
@@ -2875,8 +3266,7 @@ func TestDarwinReleaseJobsAssertHostArchitecture(t *testing.T) {
 func TestRollingDarwinProducerPinsTrustedActions(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/rolling.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/rolling.yml")
 
 	testCases := []struct {
 		stepName string
@@ -3024,16 +3414,11 @@ func TestReleaseArchiveProducersUseFreshExactArtifactStaging(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var workflow workflowConfig
-			readYAMLConfig(t, tc.path, &workflow)
+			workflow := readWorkflowConfig(t, tc.path)
 			job := workflowJobByName(t, workflow.Jobs, tc.jobName)
-			resetIndex := workflowStepIndexByName(t, workflow.Jobs, tc.jobName, tc.resetStepName)
-			buildIndex := workflowStepIndexByName(t, workflow.Jobs, tc.jobName, tc.buildStepName)
-			validateIndex := workflowStepIndexByName(t, workflow.Jobs, tc.jobName, tc.validateStepName)
-			uploadIndex := workflowStepIndexByName(t, workflow.Jobs, tc.jobName, tc.uploadStepName)
-			if buildIndex != resetIndex+1 || validateIndex != buildIndex+1 || uploadIndex != validateIndex+1 {
-				t.Fatal("archive release producer must reset, build, validate, and upload in one contiguous sequence")
-			}
+			indices := assertWorkflowContiguousSteps(t, tc.path, workflow.Jobs, tc.jobName,
+				tc.resetStepName, tc.buildStepName, tc.validateStepName, tc.uploadStepName)
+			resetIndex, validateIndex, uploadIndex := indices[0], indices[2], indices[3]
 
 			resetStep := job.Steps[resetIndex]
 			assertWorkflowStringValues(t, []workflowStringValue{
@@ -3539,7 +3924,8 @@ func TestMakefileBenchGateUsesDefaultEnforcementOnlyWhenUnset(t *testing.T) {
 func TestGoToolchainPinsAvoidKnownVulnerableRelease(t *testing.T) {
 	t.Parallel()
 
-	const minimumGoPatch = 6
+	// Go 1.27.5 fixes GO-2026-7038, GO-2026-7049, GO-2026-7051 and GO-2026-7052.
+	securityFloor := [3]int{1, 27, 5}
 	type toolchainPin struct {
 		name    string
 		content string
@@ -3549,6 +3935,7 @@ func TestGoToolchainPinsAvoidKnownVulnerableRelease(t *testing.T) {
 		{name: "go.mod", content: readConfig(t, "go.mod"), pattern: `(?m)^go (\d+)\.(\d+)\.(\d+)$`},
 		{name: "Makefile", content: readConfig(t, "Makefile"), pattern: `(?m)^GO_TOOLCHAIN \?= go(\d+)\.(\d+)\.(\d+)$`},
 		{name: "bench-gate", content: readConfig(t, "scripts/bench-gate.sh"), pattern: `(?m)^\s*GO_TOOLCHAIN="go(\d+)\.(\d+)\.(\d+)"$`},
+		{name: "Docker builder", content: readConfig(t, "Dockerfile"), pattern: `(?m)^FROM golang:(\d+)\.(\d+)\.(\d+)-alpine AS build$`},
 	}
 
 	var expected [3]int
@@ -3566,8 +3953,8 @@ func TestGoToolchainPinsAvoidKnownVulnerableRelease(t *testing.T) {
 			}
 			version[component] = value
 		}
-		if version[0] < 1 || version[0] == 1 && (version[1] < 26 || version[1] == 26 && version[2] < minimumGoPatch) {
-			t.Fatalf("%s Go version %d.%d.%d is below the 1.26.6 security baseline", pin.name, version[0], version[1], version[2])
+		if goVersionBefore(version, securityFloor) {
+			t.Fatalf("%s Go version %d.%d.%d is below the %d.%d.%d security baseline", pin.name, version[0], version[1], version[2], securityFloor[0], securityFloor[1], securityFloor[2])
 		}
 		if index == 0 {
 			expected = version
@@ -3577,6 +3964,16 @@ func TestGoToolchainPinsAvoidKnownVulnerableRelease(t *testing.T) {
 			t.Fatalf("%s Go version %d.%d.%d does not match go.mod version %d.%d.%d", pin.name, version[0], version[1], version[2], expected[0], expected[1], expected[2])
 		}
 	}
+}
+
+func goVersionBefore(version, floor [3]int) bool {
+	if version[0] != floor[0] {
+		return version[0] < floor[0]
+	}
+	if version[1] != floor[1] {
+		return version[1] < floor[1]
+	}
+	return version[2] < floor[2]
 }
 
 func TestMakefileBenchGateUsesDefaultsOnlyWhenBenchmarkConfigurationIsUnset(t *testing.T) {
@@ -3611,9 +4008,9 @@ func TestMakefileBenchGatePinsRequestedBaseRefToResolvedCommit(t *testing.T) {
 
 	repo, benchVars := newTempBenchGateGoRepo(t)
 	copyTree(t, repoPath(t, "tools/benchdelta"), filepath.Join(repo, "tools", "benchdelta"))
-	copyTree(t, repoPath(t, "internal/safeio"), filepath.Join(repo, "internal", "safeio"))
+	copyBenchGateSafeioSources(t, repo)
 	writeFile(t, filepath.Join(repo, "benchpkg", "bench_test.go"), benchmarkTestSource("benchpkg", "BenchmarkPinnedBase"))
-	runGitCommand(t, repo, "add", "go.mod", "benchpkg/bench_test.go", "tools/benchdelta", "internal/safeio")
+	runGitCommand(t, repo, "add", "go.mod", "benchpkg/bench_test.go", "tools/benchdelta", "internal/safeio", "internal/errutil")
 	runGitCommand(t, repo, "commit", "-m", "add base benchmark")
 	baseSHA := strings.TrimSpace(runGitCommand(t, repo, "rev-parse", "HEAD"))
 	runGitCommand(t, repo, "branch", "rolling-base", baseSHA)
@@ -3982,9 +4379,9 @@ func TestMakefileBenchGateIgnoresOrdinaryTestsWhenFingerprintingHarness(t *testi
 
 	repo, benchVars := newTempBenchGateGoRepo(t)
 	copyTree(t, repoPath(t, "tools/benchdelta"), filepath.Join(repo, "tools", "benchdelta"))
-	copyTree(t, repoPath(t, "internal/safeio"), filepath.Join(repo, "internal", "safeio"))
+	copyBenchGateSafeioSources(t, repo)
 	writeFile(t, filepath.Join(repo, "benchpkg", "bench_test.go"), benchmarkTestSource("benchpkg", "BenchmarkShared"))
-	runGitCommand(t, repo, "add", "go.mod", "benchpkg/bench_test.go", "tools/benchdelta", "internal/safeio")
+	runGitCommand(t, repo, "add", "go.mod", "benchpkg/bench_test.go", "tools/benchdelta", "internal/safeio", "internal/errutil")
 	runGitCommand(t, repo, "commit", "-m", "add benchmark harness")
 
 	writeFile(t, filepath.Join(repo, "benchpkg", "ordinary_test.go"), "package benchpkg\n\nimport \"testing\"\n\nfunc TestOrdinary(t *testing.T) {}\n")
@@ -4068,7 +4465,7 @@ func TestMakefileBenchGateIgnoresChangedOrdinaryTestOnlyEmbeddedFixtures(t *test
 
 	repo, benchVars := newTempBenchGateGoRepo(t)
 	copyTree(t, repoPath(t, "tools/benchdelta"), filepath.Join(repo, "tools", "benchdelta"))
-	copyTree(t, repoPath(t, "internal/safeio"), filepath.Join(repo, "internal", "safeio"))
+	copyBenchGateSafeioSources(t, repo)
 	files := []benchmarkFixtureFile{
 		{path: "benchpkg/bench_test.go", content: benchmarkTestSource("benchpkg", "BenchmarkShared")},
 		{path: "benchpkg/ordinary_test.go", content: `package benchpkg
@@ -4089,7 +4486,7 @@ func TestOrdinaryEmbeddedFixture(t *testing.T) {
 `},
 		{path: "benchpkg/testdata/ordinary.txt", content: "base ordinary fixture\n"},
 	}
-	paths := []string{"go.mod", "tools/benchdelta", "internal/safeio"}
+	paths := []string{"go.mod", "tools/benchdelta", "internal/safeio", "internal/errutil"}
 	for _, file := range files {
 		writeFile(t, filepath.Join(repo, file.path), file.content)
 		paths = append(paths, file.path)
@@ -4643,7 +5040,7 @@ func BenchmarkShared(b *testing.B) {
 	runGitCommand(t, repo, "commit", "-m", "change benchmark harness")
 }
 
-func assertChangedBenchmarkHarnessOutput(t *testing.T, output string, wantOutput string) {
+func assertChangedBenchmarkHarnessOutput(t *testing.T, output, wantOutput string) {
 	t.Helper()
 
 	for _, want := range []string{
@@ -4683,17 +5080,17 @@ func TestMakefileLockfiledriftHeadContract(t *testing.T) {
 
 	for name, want := range map[string][]string{
 		"test-lockfiledrift-head": {
-			`$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)`,
+			`$(GO_TEST) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)`,
 		},
 		"test-leaks-lockfiledrift-head": {
-			`GOLEAK=1 $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)`,
+			`GOLEAK=1 $(GO_TEST) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)`,
 		},
 		"test-race-lockfiledrift-head": {
-			`$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -race -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)`,
+			`$(GO_TEST) -race -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)`,
 		},
 		"cov-lockfiledrift-head": {
 			`mkdir -p $$(dirname "$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)")`,
-			`GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE) -covermode=atomic -coverprofile="$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)"`,
+			`GOFLAGS=-buildvcs=false $(GO_TEST) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE) -covermode=atomic -coverprofile="$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)"`,
 		},
 	} {
 		targetPattern := regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(name) + `:\n(?:\t.*\n)+`)
@@ -4705,28 +5102,6 @@ func TestMakefileLockfiledriftHeadContract(t *testing.T) {
 			if !strings.Contains(target, snippet) {
 				t.Fatalf("%s target must contain %q", name, snippet)
 			}
-		}
-	}
-
-	covPattern := regexp.MustCompile(`(?m)^cov:\n(?:\t.*\n)+`)
-	covTarget := covPattern.FindString(makefile)
-	if covTarget == "" {
-		t.Fatal("Makefile must define the cov target")
-	}
-	for _, want := range []string{
-		`grep -Ev '/internal/app$$|/internal/testutil$$|/internal/testsupport$$|/tools/benchdelta$$'`,
-		`mkdir -p $$(dirname "$(COVERAGE_DEFAULT_FILE)")`,
-		`-coverprofile="$(COVERAGE_DEFAULT_FILE)"`,
-		`mkdir -p $$(dirname "$(COVERAGE_FILE)")`,
-		`awk 'NR==1 || FNR>1 { print }' "$(COVERAGE_DEFAULT_FILE)"`,
-		`awk 'FNR>1 { print }' "$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)"`,
-		`} > "$(COVERAGE_FILE)"`,
-		`mkdir -p .artifacts`,
-		`-coverprofile="$(COVERAGE_FILE)"`,
-		`-package-min="$(COVERAGE_PACKAGE_MIN)"`,
-	} {
-		if !strings.Contains(covTarget, want) {
-			t.Fatalf("cov target must contain %q", want)
 		}
 	}
 }
@@ -4783,6 +5158,44 @@ func TestMakefileCoverageTargetsCreateConfiguredParentDirectories(t *testing.T) 
 		assertFileExists(t, totalOutput)
 		assertFileExists(t, packagesOutput)
 		assertFileExists(t, packageFailuresOutput)
+	})
+
+	t.Run("cov-check reuses merged profile", func(t *testing.T) {
+		root := newTempCoverageMakeRepo(t)
+		artifacts := filepath.Join(root, ".artifacts")
+		profile := filepath.Join(artifacts, "coverage.out")
+		if err := os.MkdirAll(artifacts, 0o755); err != nil {
+			t.Fatalf("create coverage artifacts directory: %v", err)
+		}
+		if err := os.WriteFile(profile, []byte("mode: atomic\npkg/file.go:1.1,1.2 1 1\n"), 0o644); err != nil {
+			t.Fatalf("write existing merged profile: %v", err)
+		}
+
+		runMakeTargetInDir(t, root, "cov-check", map[string]string{
+			"GO":                   fakeGo,
+			"GO_TOOLCHAIN":         "local",
+			"COVERAGE_MIN":         "98",
+			"COVERAGE_PACKAGE_MIN": "98",
+		})
+
+		assertFileExists(t, filepath.Join(artifacts, "coverage-total.txt"))
+		assertFileExists(t, filepath.Join(artifacts, "coverage-packages.txt"))
+		assertFileExists(t, filepath.Join(artifacts, "coverage-package-failures.txt"))
+		assertPathAbsent(t, filepath.Join(artifacts, "coverage-default.out"))
+		assertPathAbsent(t, filepath.Join(artifacts, "coverage-lockfiledrift-head.out"))
+	})
+
+	t.Run("cov-check fails when merged profile is missing", func(t *testing.T) {
+		root := newTempCoverageMakeRepo(t)
+		output, exitCode := runMakeTargetInDirExpectExitCode(t, root, "cov-check", map[string]string{
+			"GO":                   fakeGo,
+			"GO_TOOLCHAIN":         "local",
+			"COVERAGE_MIN":         "98",
+			"COVERAGE_PACKAGE_MIN": "98",
+		}, 2)
+		if !strings.Contains(output, "missing coverage profile for coveragegate") {
+			t.Fatalf("cov-check exit code %d did not report the missing profile:\n%s", exitCode, output)
+		}
 	})
 }
 
@@ -4895,8 +5308,7 @@ func TestReleaseOrchestrationImageTagStepsUseSanitizer(t *testing.T) {
 func TestReleaseOrchestrationUsesStaticGHCRPreparationMatrix(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release-orchestration.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release-orchestration.yml")
 
 	prepare, ok := workflow.Jobs["prepare-ghcr"]
 	if !ok {
@@ -4937,7 +5349,7 @@ func TestReleaseOrchestrationUsesStaticGHCRPreparationMatrix(t *testing.T) {
 		t.Fatalf("prepare-ghcr build tags = %q, want image_tags output", build.With["tags"])
 	}
 	publishImages := workflow.Jobs["publish-ghcr-images"]
-	assertWorkflowJobNeeds(t, publishImages, "publish-ghcr-images", workflowJobNeeds{"build-linux-windows", "build-darwin", "prepare-ghcr"})
+	assertWorkflowJobNeeds(t, publishImages, "publish-ghcr-images", workflowJobNeeds{"verify-publication-source", "validate-publication-identifiers", "build-linux-windows", "build-darwin", "prepare-ghcr"})
 	if publishImages.If != "" {
 		t.Fatalf("publish-ghcr-images if = %q, want no override of failed-needs handling", publishImages.If)
 	}
@@ -4946,11 +5358,10 @@ func TestReleaseOrchestrationUsesStaticGHCRPreparationMatrix(t *testing.T) {
 func TestReleaseOrchestrationGatesGHCRPublicationOnValidatedArtifactProducers(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release-orchestration.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release-orchestration.yml")
 
 	publishImages := workflowJobByName(t, workflow.Jobs, "publish-ghcr-images")
-	assertWorkflowJobNeeds(t, publishImages, "publish-ghcr-images", workflowJobNeeds{"build-linux-windows", "build-darwin", "prepare-ghcr"})
+	assertWorkflowJobNeeds(t, publishImages, "publish-ghcr-images", workflowJobNeeds{"verify-publication-source", "validate-publication-identifiers", "build-linux-windows", "build-darwin", "prepare-ghcr"})
 
 	var rollingWorkflow workflowConfig
 	readYAMLConfig(t, ".github/workflows/rolling.yml", &rollingWorkflow)
@@ -4962,8 +5373,7 @@ func TestReleaseOrchestrationGatesGHCRPublicationOnValidatedArtifactProducers(t 
 func TestReleaseSourceCIRunsExactSourceGate(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release-source-ci.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release-source-ci.yml")
 	source, ok := workflow.On.WorkflowCall.Inputs["source_sha"]
 	if !ok {
 		t.Fatal("release source CI must define a source_sha input")
@@ -5038,11 +5448,18 @@ func TestReleaseCallersPassMemoryApprovalToSourceCI(t *testing.T) {
 
 	var rolling workflowConfig
 	readYAMLConfig(t, ".github/workflows/rolling.yml", &rolling)
-	assertWorkflowStringValues(t, []workflowStringValue{{
-		label: "rolling memory approval",
-		got:   rolling.Jobs["verify-rolling-source-ci"].With["memory_approved"],
-		want:  "${{ contains(github.event.pull_request.labels.*.name, 'memory-approved') }}",
-	}})
+	assertWorkflowStringValues(t, []workflowStringValue{
+		{
+			label: "rolling source CI memory approval",
+			got:   rolling.Jobs["verify-rolling-source-ci"].With["memory_approved"],
+			want:  "${{ contains(github.event.pull_request.labels.*.name, 'memory-approved') }}",
+		},
+		{
+			label: "rolling orchestration memory approval",
+			got:   rolling.Jobs["orchestrate-rolling"].With["memory_approved"],
+			want:  "${{ contains(github.event.pull_request.labels.*.name, 'memory-approved') }}",
+		},
+	})
 
 	var release workflowConfig
 	readYAMLConfig(t, ".github/workflows/release.yml", &release)
@@ -5101,8 +5518,7 @@ func TestReleaseCallersWaitForExactSourceCIBeforeProducingArtifacts(t *testing.T
 		t.Run(testCase.path, func(t *testing.T) {
 			t.Parallel()
 
-			var workflow workflowConfig
-			readYAMLConfig(t, testCase.path, &workflow)
+			workflow := readWorkflowConfig(t, testCase.path)
 
 			gate := workflowJobByName(t, workflow.Jobs, testCase.gate)
 			assertWorkflowJobNeeds(t, gate, testCase.gate, workflowJobNeeds{testCase.preparation})
@@ -5129,8 +5545,7 @@ func TestReleaseCallersWaitForExactSourceCIBeforeProducingArtifacts(t *testing.T
 func TestReleaseOrchestrationUsesFreshTrustedGHCRPublicationJobs(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release-orchestration.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release-orchestration.yml")
 
 	architectures := []ghcrArchitecture{
 		{name: "amd64", platform: "linux/amd64"},
@@ -5197,8 +5612,12 @@ func assertTrustedGHCRImagePublisher(t *testing.T, workflow workflowConfig, arch
 	t.Helper()
 
 	publishImages := workflowJobByName(t, workflow.Jobs, "publish-ghcr-images")
-	assertWorkflowJobNeeds(t, publishImages, "publish-ghcr-images", workflowJobNeeds{"build-linux-windows", "build-darwin", "prepare-ghcr"})
-	assertWorkflowJobPermissions(t, publishImages, "publish-ghcr-images", map[string]string{"packages": "write"})
+	assertWorkflowJobNeeds(t, publishImages, "publish-ghcr-images", workflowJobNeeds{"verify-publication-source", "validate-publication-identifiers", "build-linux-windows", "build-darwin", "prepare-ghcr"})
+	assertWorkflowJobPermissions(t, publishImages, "publish-ghcr-images", map[string]string{
+		"attestations": "write",
+		"id-token":     "write",
+		"packages":     "write",
+	})
 	assertFreshGHCRPublisher(t, publishImages, "Log in to GHCR")
 	validation := workflowStepByName(t, workflow.Jobs, "publish-ghcr-images", "Validate OCI publication payloads")
 	assertWorkflowStepRunContainsAll(t, validation, "publish-ghcr-images validation", []string{
@@ -5275,8 +5694,12 @@ func assertTrustedGHCRManifestPublisher(t *testing.T, workflow workflowConfig) {
 	}
 
 	publishManifest := workflowJobByName(t, workflow.Jobs, "publish-ghcr-manifest")
-	assertWorkflowJobNeeds(t, publishManifest, "publish-ghcr-manifest", workflowJobNeeds{"publish-ghcr-images", "prepare-ghcr-manifest"})
-	assertWorkflowJobPermissions(t, publishManifest, "publish-ghcr-manifest", map[string]string{"packages": "write"})
+	assertWorkflowJobNeeds(t, publishManifest, "publish-ghcr-manifest", workflowJobNeeds{"verify-publication-source", "validate-publication-identifiers", "publish-ghcr-images", "prepare-ghcr-manifest"})
+	assertWorkflowJobPermissions(t, publishManifest, "publish-ghcr-manifest", map[string]string{
+		"attestations": "write",
+		"id-token":     "write",
+		"packages":     "write",
+	})
 	assertFreshGHCRPublisher(t, publishManifest, "Log in to GHCR")
 	manifestValidation := workflowStepByName(t, workflow.Jobs, "publish-ghcr-manifest", "Validate manifest publication payload")
 	assertWorkflowStepRunContainsAll(t, manifestValidation, "manifest validation", []string{
@@ -5301,8 +5724,7 @@ func assertTrustedGHCRManifestPublisher(t *testing.T, workflow workflowConfig) {
 func TestReleaseOrchestrationRequiresIntegrityBoundManifestPayload(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release-orchestration.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release-orchestration.yml")
 
 	manifestPayload := workflowStepByName(t, workflow.Jobs, "prepare-ghcr-manifest", "Prepare manifest publication payload")
 	assertWorkflowStepRunContainsAll(t, manifestPayload, "manifest payload preparation", []string{
@@ -5339,16 +5761,15 @@ func TestReleaseOrchestrationRequiresIntegrityBoundManifestPayload(t *testing.T)
 		`unexpected image reference`,
 	})
 
-	if len(publishManifest.Permissions) != 1 || publishManifest.Permissions["packages"] != "write" {
-		t.Fatalf("publish-ghcr-manifest permissions = %#v, want packages: write", publishManifest.Permissions)
+	if len(publishManifest.Permissions) != 3 || publishManifest.Permissions["packages"] != "write" || publishManifest.Permissions["id-token"] != "write" || publishManifest.Permissions["attestations"] != "write" {
+		t.Fatalf("publish-ghcr-manifest permissions = %#v, want packages, id-token, and attestations write", publishManifest.Permissions)
 	}
 }
 
 func TestReleaseOrchestrationRequiresDigestPinnedGHCRManifests(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release-orchestration.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release-orchestration.yml")
 
 	publishImages := workflowJobByName(t, workflow.Jobs, "publish-ghcr-images")
 	architectures := []struct {
@@ -5417,8 +5838,7 @@ func TestReleaseOrchestrationRequiresDigestPinnedGHCRManifests(t *testing.T) {
 func TestReleaseOrchestrationDedupesPlatformOCIManifestDescriptorsByDigest(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release-orchestration.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release-orchestration.yml")
 
 	validation := workflowStepByName(t, workflow.Jobs, "publish-ghcr-images", "Validate OCI publication payloads")
 	assertWorkflowStepRunContainsAll(t, validation, "unique OCI image digest validation", []string{
@@ -5430,8 +5850,7 @@ func TestReleaseOrchestrationDedupesPlatformOCIManifestDescriptorsByDigest(t *te
 func TestReleaseOrchestrationRequiresExactTrustedArchitectureTags(t *testing.T) {
 	t.Parallel()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, ".github/workflows/release-orchestration.yml", &workflow)
+	workflow := readWorkflowConfig(t, ".github/workflows/release-orchestration.yml")
 
 	publishImages := workflowJobByName(t, workflow.Jobs, "publish-ghcr-images")
 	validation := workflowStepByName(t, workflow.Jobs, "publish-ghcr-images", "Validate OCI publication payloads")
@@ -5484,12 +5903,194 @@ func TestReleaseOrchestrationRequiresExactTrustedArchitectureTags(t *testing.T) 
 			t.Fatalf("trusted architecture tags must use deterministic byte equality, not %q", insufficientValidation)
 		}
 	}
-	if len(publishImages.Permissions) != 1 || publishImages.Permissions["packages"] != "write" {
-		t.Fatalf("publish-ghcr-images permissions = %#v, want packages: write", publishImages.Permissions)
+	if len(publishImages.Permissions) != 3 || publishImages.Permissions["packages"] != "write" || publishImages.Permissions["id-token"] != "write" || publishImages.Permissions["attestations"] != "write" {
+		t.Fatalf("publish-ghcr-images permissions = %#v, want packages, id-token, and attestations write", publishImages.Permissions)
 	}
 }
 
-func assertGHCRJobDoesNotReference(t *testing.T, job workflowJobConfig, needle string, jobLabel string) {
+func TestReleaseAttestationsStayOnPublishingJobs(t *testing.T) {
+	t.Parallel()
+
+	const attestAction = "actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"
+	callerPermissions := map[string]string{
+		"attestations": "write",
+		"contents":     "read",
+		"id-token":     "write",
+		"packages":     "write",
+	}
+
+	release := readWorkflowConfig(t, ".github/workflows/release.yml")
+	rolling := readWorkflowConfig(t, ".github/workflows/rolling.yml")
+	assertWorkflowJobPermissions(t, workflowJobByName(t, release.Jobs, "orchestrate-release"), "orchestrate-release", callerPermissions)
+	assertWorkflowJobPermissions(t, workflowJobByName(t, rolling.Jobs, "orchestrate-rolling"), "orchestrate-rolling", callerPermissions)
+
+	orchestration := readWorkflowConfig(t, ".github/workflows/release-orchestration.yml")
+	for _, jobName := range []string{"build-linux-windows", "build-darwin", "prepare-ghcr", "prepare-ghcr-manifest", "validate-publication-identifiers"} {
+		job := workflowJobByName(t, orchestration.Jobs, jobName)
+		if _, ok := job.Permissions["id-token"]; ok {
+			t.Fatalf("%s must not request id-token", jobName)
+		}
+		if _, ok := job.Permissions["attestations"]; ok {
+			t.Fatalf("%s must not request attestations", jobName)
+		}
+	}
+	for _, stepName := range []string{"Attest amd64 release image", "Attest arm64 release image"} {
+		step := workflowStepByName(t, orchestration.Jobs, "publish-ghcr-images", stepName)
+		if step.Uses != attestAction || step.With["push-to-registry"] != "true" || step.With["subject-name"] != "${{ steps.ghcr_image.outputs.name }}" || step.With["predicate-type"] != "https://slsa.dev/provenance/v1" || step.With["predicate-path"] != "${{ runner.temp }}/lopper-release-provenance.json" {
+			t.Fatalf("%s = %#v", stepName, step)
+		}
+	}
+	manifestAttest := workflowStepByName(t, orchestration.Jobs, "publish-ghcr-manifest", "Attest multi-arch release image")
+	if manifestAttest.Uses != attestAction || manifestAttest.With["push-to-registry"] != "true" || manifestAttest.With["subject-digest"] != "${{ steps.manifest_digest.outputs.digest }}" || manifestAttest.With["predicate-type"] != "https://slsa.dev/provenance/v1" {
+		t.Fatalf("multi-arch attestation = %#v", manifestAttest)
+	}
+	digestStep := workflowStepByName(t, orchestration.Jobs, "publish-ghcr-manifest", "Resolve published manifest digest")
+	assertWorkflowStepRunContainsAll(t, digestStep, "published manifest digest", []string{
+		`docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}'`,
+		`[[ ! "${ref_digest}" =~ ^sha256:[0-9a-f]{64}$ ]]`,
+		`Published manifest tags do not share one digest`,
+	})
+}
+
+func releaseProvenancePredicateScript(t *testing.T) string {
+	t.Helper()
+	type source struct {
+		path, job, sha, ref string
+	}
+	sources := []source{
+		{path: ".github/workflows/release.yml", job: "publish", sha: "${{ needs.prepare-release.outputs.sha }}", ref: "refs/tags/${{ needs.prepare-release.outputs.tag }}"},
+		{path: ".github/workflows/rolling.yml", job: "publish-rolling", sha: "${{ needs.prepare-rolling.outputs.source_sha }}", ref: "refs/tags/${{ needs.prepare-rolling.outputs.tag }}"},
+		{path: ".github/workflows/release-orchestration.yml", job: "publish-ghcr-images", sha: "${{ inputs.source_sha || github.sha }}", ref: "refs/tags/${{ inputs.tag }}"},
+		{path: ".github/workflows/release-orchestration.yml", job: "publish-ghcr-manifest", sha: "${{ inputs.source_sha || github.sha }}", ref: "refs/tags/${{ inputs.tag }}"},
+		{path: ".github/workflows/docker-ghcr.yml", job: "build-and-push", sha: "${{ github.sha }}", ref: "${{ github.ref }}"},
+	}
+	var run string
+	for _, source := range sources {
+		workflow := readWorkflowConfig(t, source.path)
+		step := workflowStepByName(t, workflow.Jobs, source.job, "Write release provenance predicate")
+		if step.Env["RELEASE_SOURCE_SHA"] != source.sha || step.Env["RELEASE_SOURCE_REF"] != source.ref {
+			t.Fatalf("%s %s source = %#v", source.path, source.job, step.Env)
+		}
+		if run == "" {
+			run = step.Run
+		} else if step.Run != run {
+			t.Fatalf("%s %s provenance predicate script drifted", source.path, source.job)
+		}
+	}
+	if strings.Contains(run, `echo "${oidc_token}"`) || strings.Contains(run, "printf '%s' \"${oidc_token}\"") {
+		t.Fatal("provenance predicate script must not print the OIDC token")
+	}
+	return run
+}
+
+func TestReleaseProvenancePredicateRecordsWorkflowAndSourceCommits(t *testing.T) {
+	t.Parallel()
+
+	run := releaseProvenancePredicateScript(t)
+
+	workflowSHA := strings.Repeat("a", 40)
+	sourceSHA := strings.Repeat("b", 40)
+	claims := map[string]any{
+		"sha": workflowSHA, "ref": "refs/heads/main", "repository": "ben-ranford/lopper",
+		"event_name":    "workflow_dispatch",
+		"workflow_ref":  "ben-ranford/lopper/.github/workflows/release.yml@refs/heads/main",
+		"repository_id": "123", "repository_owner_id": 84072202, "runner_environment": "github-hosted",
+		"run_id": "99", "run_attempt": "1",
+	}
+	dir := t.TempDir()
+	writeFileMode(t, filepath.Join(dir, "curl"), "#!/bin/sh\nprintf '%s' \"$FIXTURE_JWT\"\n", 0o700)
+	runPredicate := func(t *testing.T, releaseSHA, githubSHA, sourceRef string) ([]byte, error) {
+		t.Helper()
+		payload, err := json.Marshal(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		token := "aaa." + base64.RawURLEncoding.EncodeToString(payload) + ".bbb"
+		cmd := exec.Command("bash", "-c", run)
+		cmd.Env = append(os.Environ(),
+			"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+			"FIXTURE_JWT="+token,
+			"RELEASE_SOURCE_SHA="+releaseSHA,
+			"RELEASE_SOURCE_REF="+sourceRef,
+			"RUNNER_TEMP="+dir,
+			"ACTIONS_ID_TOKEN_REQUEST_URL=https://example.invalid/token",
+			"ACTIONS_ID_TOKEN_REQUEST_TOKEN=request-token",
+			"GITHUB_SHA="+githubSHA,
+			"GITHUB_REPOSITORY=ben-ranford/lopper",
+			"GITHUB_REF=refs/heads/main",
+			"GITHUB_SERVER_URL=https://github.com",
+		)
+		output, err := cmd.CombinedOutput()
+		predicate, readErr := os.ReadFile(filepath.Join(dir, "lopper-release-provenance.json"))
+		if err != nil {
+			return output, err
+		}
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		return predicate, nil
+	}
+	sourceRef := "refs/tags/v1.8.9"
+	predicate, err := runPredicate(t, sourceSHA, workflowSHA, sourceRef)
+	if err != nil {
+		t.Fatalf("predicate writer failed: %v\n%s", err, predicate)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(predicate, &got); err != nil {
+		t.Fatal(err)
+	}
+	buildDefinition, _ := got["buildDefinition"].(map[string]any)
+	dependencies, _ := buildDefinition["resolvedDependencies"].([]any)
+	if len(dependencies) != 2 {
+		t.Fatalf("resolved dependencies = %#v", got)
+	}
+	assertDependencyCommit(t, dependencies, "refs/heads/main", workflowSHA)
+	assertDependencyCommit(t, dependencies, sourceRef, sourceSHA)
+	assertTextContainsAll(t, string(predicate), "release provenance predicate", []string{
+		`"id":"https://github.com/ben-ranford/lopper/.github/workflows/release.yml@refs/heads/main"`,
+	})
+	if _, err := runPredicate(t, sourceSHA, strings.Repeat("c", 40), sourceRef); err == nil {
+		t.Fatal("predicate writer accepted an OIDC SHA that differs from GITHUB_SHA")
+	}
+	if _, err := runPredicate(t, "not-a-sha", workflowSHA, sourceRef); err == nil {
+		t.Fatal("predicate writer accepted a malformed release source SHA")
+	}
+	if _, err := runPredicate(t, sourceSHA, workflowSHA, "refs/heads/main"); err == nil {
+		t.Fatal("predicate writer accepted one ref resolved to two commits")
+	}
+	if _, err := runPredicate(t, sourceSHA, workflowSHA, "not-a-ref"); err == nil {
+		t.Fatal("predicate writer accepted a source ref that is not a git ref")
+	}
+	t.Run("reusable workflow builder", func(t *testing.T) {
+		claims["job_workflow_ref"] = "ben-ranford/lopper/.github/workflows/release-orchestration.yml@refs/heads/main"
+		predicate, err := runPredicate(t, sourceSHA, workflowSHA, sourceRef)
+		if err != nil {
+			t.Fatalf("predicate writer failed: %v\n%s", err, predicate)
+		}
+		assertTextContainsAll(t, string(predicate), "reusable workflow provenance predicate", []string{
+			`"id":"https://github.com/ben-ranford/lopper/.github/workflows/release-orchestration.yml@refs/heads/main"`,
+		})
+	})
+}
+
+func assertDependencyCommit(t *testing.T, dependencies []any, ref, commit string) {
+	t.Helper()
+	wantURI := "git+https://github.com/ben-ranford/lopper@" + ref
+	for _, item := range dependencies {
+		dependency, _ := item.(map[string]any)
+		if dependency["uri"] != wantURI {
+			continue
+		}
+		digest, _ := dependency["digest"].(map[string]any)
+		if digest["gitCommit"] != commit {
+			t.Fatalf("%s commit = %#v, want %s", ref, digest["gitCommit"], commit)
+		}
+		return
+	}
+	t.Fatalf("missing provenance dependency %s in %#v", wantURI, dependencies)
+}
+
+func assertGHCRJobDoesNotReference(t *testing.T, job workflowJobConfig, needle, jobLabel string) {
 	t.Helper()
 
 	assertStringMapDoesNotContain(t, job.Env, needle, jobLabel+" job env")
@@ -5547,7 +6148,7 @@ func assertFreshGHCRPublisherStep(t *testing.T, step workflowStepConfig) {
 	}
 }
 
-func assertStringMapDoesNotContain(t *testing.T, values map[string]string, needle string, label string) {
+func assertStringMapDoesNotContain(t *testing.T, values map[string]string, needle, label string) {
 	t.Helper()
 
 	for key, value := range values {
@@ -5555,7 +6156,7 @@ func assertStringMapDoesNotContain(t *testing.T, values map[string]string, needl
 	}
 }
 
-func assertStringsDoNotContain(t *testing.T, values []string, needle string, label string) {
+func assertStringsDoNotContain(t *testing.T, values []string, needle, label string) {
 	t.Helper()
 
 	for _, value := range values {
@@ -5573,7 +6174,7 @@ func mapValues(values map[string]string) []string {
 	return result
 }
 
-func assertArchImageTagStep(t *testing.T, step workflowStepConfig, stepName string, suffix string) {
+func assertArchImageTagStep(t *testing.T, step workflowStepConfig, stepName, suffix string) {
 	t.Helper()
 
 	if step.Shell != "bash" {
@@ -5621,44 +6222,151 @@ func assertManifestImageTagStep(t *testing.T, manifestStep workflowStepConfig) {
 func TestHomebrewTapWorkflowsContainRequiredFormulaValidationCommands(t *testing.T) {
 	t.Parallel()
 
-	testCases := []struct {
-		name    string
-		command string
-		message string
-	}{
-		{
-			name:    "trust local tap",
-			command: "brew trust ben-ranford/tap",
-			message: "must trust the local Homebrew tap before auditing formulae",
-		},
-		{
-			name:    "disable linux sandbox",
-			command: "export HOMEBREW_NO_SANDBOX_LINUX=1",
-			message: "must disable the Linux Homebrew sandbox before build-from-source formula validation",
-		},
+	for _, tc := range []homebrewFormulaValidationCase{
+		{".github/workflows/ci.yml", "homebrew-tap-verify", "Run Homebrew audit and test", `tap_remote="file://${PWD}/homebrew-tap"`, ""},
+		{".github/workflows/release.yml", "validate-homebrew-tap", "Validate formula", `tap_remote="file://${PWD}"`, "homebrew-tap"},
+		{".github/workflows/rolling.yml", "validate-homebrew-tap-rolling", "Validate rolling formula", `tap_remote="file://${PWD}"`, "homebrew-tap"},
+	} {
+		tc := tc
+		t.Run(tc.workflowPath, func(t *testing.T) {
+			assertHomebrewFormulaValidationCommands(t, tc)
+		})
 	}
+}
 
-	for _, tc := range testCases {
+type homebrewFormulaValidationCase struct {
+	workflowPath string
+	jobName      string
+	stepName     string
+	remote       string
+	workingDir   string
+}
+
+func assertHomebrewFormulaValidationCommands(t *testing.T, tc homebrewFormulaValidationCase) {
+	t.Helper()
+	var workflow struct {
+		Jobs map[string]workflowJobConfig `yaml:"jobs"`
+	}
+	readYAMLConfig(t, tc.workflowPath, &workflow)
+	step := workflowStepByName(t, workflow.Jobs, tc.jobName, tc.stepName)
+	if step.WorkingDirectory != tc.workingDir {
+		t.Fatalf("working directory = %q, want %q", step.WorkingDirectory, tc.workingDir)
+	}
+	assertOrderedWorkflowCommands(t, step.Run, "brew untap ben-ranford/tap", tc.remote, homebrewTrustCommand(tc.workflowPath), `brew tap --custom-remote ben-ranford/tap "${tap_remote}"`)
+	for _, command := range []string{"brew audit --strict --online", "export HOMEBREW_NO_SANDBOX_LINUX=1", "brew install --build-from-source", "brew test "} {
+		if !strings.Contains(step.Run, command) {
+			t.Fatalf("validation step missing %q", command)
+		}
+	}
+	if strings.Contains(readConfig(t, tc.workflowPath), "HOMEBREW_NO_REQUIRE_TAP_TRUST") {
+		t.Fatal("workflow must not bypass Homebrew tap trust")
+	}
+}
+
+func homebrewTrustCommand(workflowPath string) string {
+	if workflowPath == ".github/workflows/ci.yml" {
+		return `brew trust --tap "${tap_remote}"`
+	}
+	return `brew trust "${tap_remote}"`
+}
+
+func assertOrderedWorkflowCommands(t *testing.T, run string, commands ...string) {
+	t.Helper()
+	previous := -1
+	for _, command := range commands {
+		position := strings.Index(run, command)
+		if position < 0 || position <= previous {
+			t.Fatalf("command ordering missing or invalid for %q", command)
+		}
+		previous = position
+	}
+}
+
+func TestHomebrewTapValidationCommitsCandidateFormulaBeforeFileRemoteClone(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range homebrewTapWorkflowCases() {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			for _, path := range []string{
-				".github/workflows/ci.yml",
-				".github/workflows/release.yml",
-				".github/workflows/rolling.yml",
-			} {
-				path := path
-				t.Run(path, func(t *testing.T) {
-					t.Parallel()
+			var workflow struct {
+				Jobs map[string]workflowJobConfig `yaml:"jobs"`
+			}
+			readYAMLConfig(t, tc.workflowPath, &workflow)
 
-					workflowText := readConfig(t, path)
-					if !strings.Contains(workflowText, tc.command) {
-						t.Fatalf("%s %s", path, tc.message)
-					}
+			regenerateStep := workflowStepByName(t, workflow.Jobs, tc.validationJobName, tc.regenerateStepName)
+			for _, candidate := range []struct {
+				name     string
+				contents string
+			}{
+				{name: "changed formula", contents: "generated candidate formula\n"},
+				{name: "unchanged formula", contents: "committed formula\n"},
+			} {
+				candidate := candidate
+				t.Run(candidate.name, func(t *testing.T) {
+					assertFileRemoteCloneUsesValidationCommit(t, tc.formulaPath, candidate.contents, validationFormulaCommitSnippet(t, regenerateStep, tc.formulaPath))
 				})
 			}
 		})
+	}
+}
+
+func validationFormulaCommitSnippet(t *testing.T, step workflowStepConfig, formulaPath string) string {
+	t.Helper()
+
+	start := strings.Index(step.Run, "git add "+formulaPath)
+	if start < 0 {
+		return ""
+	}
+	return strings.TrimSpace(step.Run[start:])
+}
+
+func assertFileRemoteCloneUsesValidationCommit(t *testing.T, formulaPath, candidateFormula, validationCommit string) {
+	t.Helper()
+
+	repoPath := filepath.Join(t.TempDir(), "homebrew-tap")
+	formulaFilePath := filepath.Join(repoPath, filepath.FromSlash(formulaPath))
+	readmePath := filepath.Join(repoPath, "README.md")
+	if err := os.MkdirAll(repoPath, 0o755); err != nil {
+		t.Fatalf("create tap directory: %v", err)
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Homebrew tap validation"},
+		{"config", "user.email", "homebrew-tap-validation@users.noreply.github.com"},
+	} {
+		runGitCommand(t, repoPath, args...)
+	}
+	writeFile(t, formulaFilePath, "committed formula\n")
+	writeFile(t, readmePath, "committed readme\n")
+	runGitCommand(t, repoPath, "add", formulaPath, "README.md")
+	runGitCommand(t, repoPath, "commit", "--no-verify", "-m", "committed formula")
+
+	writeFile(t, formulaFilePath, candidateFormula)
+	writeFile(t, readmePath, "uncommitted readme\n")
+	runGitCommand(t, repoPath, "add", "README.md")
+	firstClonePath := filepath.Join(t.TempDir(), "first-clone")
+	runGitCommand(t, t.TempDir(), "clone", "file://"+repoPath, firstClonePath)
+	if got := readFile(t, filepath.Join(firstClonePath, filepath.FromSlash(formulaPath))); got != "committed formula\n" {
+		t.Fatalf("file remote clone formula = %q, want committed formula", got)
+	}
+
+	if validationCommit != "" {
+		validationCommand := exec.Command("bash", "-c", validationCommit)
+		validationCommand.Dir = repoPath
+		validationCommand.Env = gitexec.SanitizedEnv()
+		if output, err := validationCommand.CombinedOutput(); err != nil {
+			t.Fatalf("run validation formula commit: %v\n%s", err, output)
+		}
+	}
+	secondClonePath := filepath.Join(t.TempDir(), "second-clone")
+	runGitCommand(t, t.TempDir(), "clone", "file://"+repoPath, secondClonePath)
+	if got := readFile(t, filepath.Join(secondClonePath, filepath.FromSlash(formulaPath))); got != candidateFormula {
+		t.Fatalf("file remote clone formula after local commit = %q, want %q", got, candidateFormula)
+	}
+	if got := readFile(t, filepath.Join(secondClonePath, "README.md")); got != "committed readme\n" {
+		t.Fatalf("file remote clone readme = %q, want unchanged committed readme", got)
 	}
 }
 
@@ -5817,8 +6525,7 @@ func assertHomebrewTapWorkflowUsesFreshPrivilegedJob(t *testing.T, tc homebrewTa
 func assertHomebrewTapWorkflowSkipsAllJobsWithoutToken(t *testing.T, tc homebrewTapWorkflowCase) {
 	t.Helper()
 
-	var workflow workflowConfig
-	readYAMLConfig(t, tc.workflowPath, &workflow)
+	workflow := readWorkflowConfig(t, tc.workflowPath)
 	workflowText := readConfig(t, tc.workflowPath)
 
 	assertTapTokenGateJob(t, workflow.Jobs, workflowText, tc)
@@ -6074,7 +6781,7 @@ func assertPrivilegedStepOmitsUnsafePatterns(t *testing.T, pushStep workflowStep
 	}
 }
 
-func assertImmutableSourceBinding(t *testing.T, workflowPath string, run string, tc homebrewTapWorkflowCase) {
+func assertImmutableSourceBinding(t *testing.T, workflowPath, run string, tc homebrewTapWorkflowCase) {
 	t.Helper()
 
 	for _, want := range []string{
@@ -6101,16 +6808,7 @@ func assertImmutableSourceBinding(t *testing.T, workflowPath string, run string,
 	}
 }
 
-func hasAutomerge(values []bool, want bool) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
-}
-
-func runReleaseImageTagScript(t *testing.T, imageTags string, suffix string) string {
+func runReleaseImageTagScript(t *testing.T, imageTags, suffix string) string {
 	t.Helper()
 
 	cmd := releaseImageTagScriptCommand(t, imageTags, suffix)
@@ -6121,7 +6819,7 @@ func runReleaseImageTagScript(t *testing.T, imageTags string, suffix string) str
 	return string(output)
 }
 
-func releaseImageTagScriptCommand(t *testing.T, imageTags string, suffix string) *exec.Cmd {
+func releaseImageTagScriptCommand(t *testing.T, imageTags, suffix string) *exec.Cmd {
 	t.Helper()
 
 	cmd := exec.Command("bash", repoPath(t, "scripts/release-image-tags.sh"))
@@ -6129,7 +6827,32 @@ func releaseImageTagScriptCommand(t *testing.T, imageTags string, suffix string)
 	return cmd
 }
 
-func workflowStepByName(t *testing.T, jobs map[string]workflowJobConfig, jobName string, stepName string) workflowStepConfig {
+func assertWorkflowContiguousSteps(t *testing.T, path string, jobs map[string]workflowJobConfig, jobName string, names ...string) []int {
+	t.Helper()
+	job := workflowJobByName(t, jobs, jobName)
+	indices, err := workflowContiguousStepIndices(job, names)
+	if err != nil {
+		t.Fatalf("%s job %s: %v", path, jobName, err)
+	}
+	return indices
+}
+
+func workflowContiguousStepIndices(job workflowJobConfig, names []string) ([]int, error) {
+	indices := make([]int, 0, len(names))
+	for _, name := range names {
+		index := slices.IndexFunc(job.Steps, func(step workflowStepConfig) bool { return step.Name == name })
+		if index < 0 {
+			return nil, fmt.Errorf("must define step %q", name)
+		}
+		if len(indices) > 0 && index != indices[len(indices)-1]+1 {
+			return nil, fmt.Errorf("step %q must immediately follow %q", name, names[len(indices)-1])
+		}
+		indices = append(indices, index)
+	}
+	return indices, nil
+}
+
+func workflowStepByName(t *testing.T, jobs map[string]workflowJobConfig, jobName, stepName string) workflowStepConfig {
 	t.Helper()
 
 	return jobs[jobName].Steps[workflowStepIndexByName(t, jobs, jobName, stepName)]
@@ -6145,7 +6868,7 @@ func workflowJobByName(t *testing.T, jobs map[string]workflowJobConfig, jobName 
 	return job
 }
 
-func workflowStepIndexByName(t *testing.T, jobs map[string]workflowJobConfig, jobName string, stepName string) int {
+func workflowStepIndexByName(t *testing.T, jobs map[string]workflowJobConfig, jobName, stepName string) int {
 	t.Helper()
 
 	job, ok := jobs[jobName]
@@ -6161,7 +6884,7 @@ func workflowStepIndexByName(t *testing.T, jobs map[string]workflowJobConfig, jo
 	return -1
 }
 
-func assertWorkflowEnvKeyOnlyOnStep(t *testing.T, jobs map[string]workflowJobConfig, key string, wantJob string, wantStep string) {
+func assertWorkflowEnvKeyOnlyOnStep(t *testing.T, jobs map[string]workflowJobConfig, key, wantJob, wantStep string) {
 	t.Helper()
 
 	credentialedSteps := 0
@@ -6371,7 +7094,7 @@ func assertWorkflowStepRunOmitsAll(t *testing.T, step workflowStepConfig, stepLa
 	}
 }
 
-func assertTextAppearsBefore(t *testing.T, text string, earlier string, later string, message string) {
+func assertTextAppearsBefore(t *testing.T, text, earlier, later, message string) {
 	t.Helper()
 
 	earlierIndex := strings.Index(text, earlier)
@@ -6413,7 +7136,7 @@ func assertWorkflowStepRunContainsAll(t *testing.T, step workflowStepConfig, ste
 	}
 }
 
-func assertTextContainsAll(t *testing.T, text string, textLabel string, wants []string) {
+func assertTextContainsAll(t *testing.T, text, textLabel string, wants []string) {
 	t.Helper()
 
 	for _, want := range wants {
@@ -6423,7 +7146,7 @@ func assertTextContainsAll(t *testing.T, text string, textLabel string, wants []
 	}
 }
 
-func assertWorkflowStepEnvMissing(t *testing.T, step workflowStepConfig, key string, message string) {
+func assertWorkflowStepEnvMissing(t *testing.T, step workflowStepConfig, key, message string) {
 	t.Helper()
 
 	if _, ok := step.Env[key]; ok {
@@ -6490,15 +7213,6 @@ func workflowStepWithString(t *testing.T, step workflowStepConfig, key string) s
 	return value
 }
 
-func TestAnalysisCacheSchemaInvalidatesPreV6Entries(t *testing.T) {
-	const expectedDeclaration = `const analysisCacheSchemaVersion = "v6"`
-
-	source := readConfig(t, "internal/analysis/cache_entry.go")
-	if !strings.Contains(source, expectedDeclaration) {
-		t.Fatalf("analysis cache schema must invalidate pre-v6 entries; expected %q", expectedDeclaration)
-	}
-}
-
 func readJSONConfig(t *testing.T, path string, target any) {
 	t.Helper()
 
@@ -6506,6 +7220,13 @@ func readJSONConfig(t *testing.T, path string, target any) {
 	if err := json.Unmarshal([]byte(data), target); err != nil {
 		t.Fatalf("parse %s: %v", path, err)
 	}
+}
+
+func readWorkflowConfig(t *testing.T, path string) workflowConfig {
+	t.Helper()
+	var workflow workflowConfig
+	readYAMLConfig(t, path, &workflow)
+	return workflow
 }
 
 func readYAMLConfig(t *testing.T, path string, target any) {
@@ -6600,9 +7321,7 @@ func newTempCoverageMakeRepo(t *testing.T) string {
 		t.Fatalf("create temp scripts directory: %v", err)
 	}
 	benchGateScript := readConfig(t, "scripts/bench-gate.sh")
-	if err := os.WriteFile(filepath.Join(root, "scripts", "bench-gate.sh"), []byte(benchGateScript), 0o755); err != nil {
-		t.Fatalf("write temp bench-gate script: %v", err)
-	}
+	writeFileMode(t, filepath.Join(root, "scripts", "bench-gate.sh"), benchGateScript, 0o755)
 	return root
 }
 
@@ -6627,14 +7346,17 @@ func newTempBenchGateGoRepo(t *testing.T) (string, map[string]string) {
 	if err != nil {
 		t.Fatalf("resolve go binary: %v", err)
 	}
+	// Resolve the caller's effective cache only for Go fixtures, before replacing
+	// HOME. Other fixtures deliberately put a test-binary launcher on PATH as go.
+	cache, err := callerGoCache()
+	if err != nil {
+		t.Fatalf("resolve benchmark fixture Go cache: %v", err)
+	}
 	homeDir := filepath.Join(t.TempDir(), "home")
-	cacheDir := filepath.Join(t.TempDir(), "gocache")
 	moduleCacheDir := currentGoModuleCache(t, goPath)
 	ensureCurrentGoModuleCached(t, goPath, moduleCacheDir, "golang.org/x/sys")
-	for _, dir := range []string{homeDir, cacheDir} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			t.Fatalf("create Go environment directory: %v", err)
-		}
+	if err := os.MkdirAll(homeDir, 0o755); err != nil {
+		t.Fatalf("create Go environment directory: %v", err)
 	}
 	writeFile(t, filepath.Join(repo, "go.mod"), "module github.com/ben-ranford/lopper\n\ngo 1.26.0\n\nrequire "+currentGoModRequirement(t, "golang.org/x/sys")+"\n")
 	writeFile(t, filepath.Join(repo, "go.sum"), currentGoSumEntries(t, "golang.org/x/sys"))
@@ -6645,7 +7367,7 @@ func newTempBenchGateGoRepo(t *testing.T) (string, map[string]string) {
 		"GO_BIN":       goPath,
 		"GO_TOOLCHAIN": "local",
 		"HOME":         homeDir,
-		"GOCACHE":      cacheDir,
+		"GOCACHE":      cache,
 		"GOMODCACHE":   moduleCacheDir,
 		"BENCH_COUNT":  "1",
 		"BENCH_TIME":   "1x",
@@ -6740,15 +7462,12 @@ func currentGoSumEntries(t *testing.T, modulePath string) string {
 	return strings.Join(entries, "\n") + "\n"
 }
 
-func writeExecutableFile(t *testing.T, path string, contents string) {
+func writeExecutableFile(t *testing.T, path, contents string) {
 	t.Helper()
-
-	if err := os.WriteFile(path, []byte(contents), 0o755); err != nil {
-		t.Fatalf("write executable %s: %v", path, err)
-	}
+	writeFileMode(t, path, contents, 0o755)
 }
 
-func assertPinnedGoBinInvocations(t *testing.T, logPath string, resolvedGoBin string) {
+func assertPinnedGoBinInvocations(t *testing.T, logPath, resolvedGoBin string) {
 	t.Helper()
 
 	logBytes, err := os.ReadFile(logPath)
@@ -6793,10 +7512,7 @@ func newCoverageFakeGo(t *testing.T) string {
 	t.Helper()
 
 	path := filepath.Join(t.TempDir(), "fake-go.sh")
-	script := readConfig(t, "scripts/testdata/fake-go-coverage.sh")
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake go: %v", err)
-	}
+	writeFileMode(t, path, readConfig(t, "scripts/testdata/fake-go-coverage.sh"), 0o755)
 	return path
 }
 
@@ -6890,13 +7606,13 @@ func runGitCommand(t *testing.T, dir string, args ...string) string {
 	return string(output)
 }
 
-func assertMemoryBenchArtifacts(t *testing.T, repo string, wantStatus string, wantContains []string, wantOmit []string) {
+func assertMemoryBenchArtifacts(t *testing.T, repo, wantStatus string, wantContains, wantOmit []string) {
 	t.Helper()
 
 	assertMemoryBenchArtifactsAtPaths(t, repo, filepath.Join(".artifacts", "memory-bench-summary.md"), filepath.Join(".artifacts", "memory-bench-status.txt"), wantStatus, wantContains, wantOmit)
 }
 
-func assertMemoryBenchArtifactsAtPaths(t *testing.T, repo string, summaryRelPath string, statusRelPath string, wantStatus string, wantContains []string, wantOmit []string) {
+func assertMemoryBenchArtifactsAtPaths(t *testing.T, repo, summaryRelPath, statusRelPath, wantStatus string, wantContains, wantOmit []string) {
 	t.Helper()
 
 	statusPath := filepath.Join(repo, statusRelPath)
@@ -6926,7 +7642,7 @@ func assertMemoryBenchArtifactsAtPaths(t *testing.T, repo string, summaryRelPath
 	}
 }
 
-func embeddedPythonScript(t *testing.T, run string, marker string) string {
+func embeddedPythonScript(t *testing.T, run, marker string) string {
 	t.Helper()
 
 	_, after, ok := strings.Cut(run, marker+"\n")
@@ -7000,7 +7716,7 @@ func writeTarFixture(t *testing.T, members []tarFixtureMember) string {
 	return archivePath
 }
 
-func assertTarValidatorRejects(t *testing.T, validator string, archivePath string, want string) {
+func assertTarValidatorRejects(t *testing.T, validator, archivePath, want string) {
 	t.Helper()
 
 	cmd := exec.Command("python3", "-", archivePath)
@@ -7014,7 +7730,7 @@ func assertTarValidatorRejects(t *testing.T, validator string, archivePath strin
 	}
 }
 
-func assertTarValidatorAccepts(t *testing.T, validator string, archivePath string) {
+func assertTarValidatorAccepts(t *testing.T, validator, archivePath string) {
 	t.Helper()
 
 	cmd := exec.Command("python3", "-", archivePath)

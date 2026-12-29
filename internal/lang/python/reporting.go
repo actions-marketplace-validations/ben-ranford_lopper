@@ -11,6 +11,9 @@ import (
 const CodemodSuggestionsFeature = "python-codemod-suggestions"
 
 func buildRequestedPythonDependencies(req language.Request, scan scanResult) ([]report.DependencyReport, []string) {
+	if normalizeDependencyID(req.Dependency) != "" {
+		req.TopN = 0
+	}
 	buildDependency := func(dependency string, current scanResult) (report.DependencyReport, []string) {
 		return buildDependencyReport(dependency, current, req)
 	}
@@ -18,7 +21,7 @@ func buildRequestedPythonDependencies(req language.Request, scan scanResult) ([]
 }
 
 func buildTopPythonDependencies(topN int, scan scanResult, weights report.RemovalCandidateWeights) ([]report.DependencyReport, []string) {
-	dependencies := sortedDependencyUnion(scan.DeclaredDependencies, scan.ImportedDependencies)
+	dependencies := shared.SortedDependencyUnion(scan.DeclaredDependencies, scan.ImportedDependencies)
 	reportBuilder := func(dependency string) (report.DependencyReport, []string) {
 		return buildDependencyReport(dependency, scan, language.Request{})
 	}
@@ -26,23 +29,13 @@ func buildTopPythonDependencies(topN int, scan scanResult, weights report.Remova
 }
 
 func buildDependencyReport(dependency string, scan scanResult, req language.Request) (report.DependencyReport, []string) {
-	stats := shared.BuildDependencyStats(dependency, pythonFileUsages(scan), normalizeDependencyID)
+	stats := shared.BuildDependencyStats(dependency, shared.FileUsages(scan.Files), normalizeDependencyID)
 	warnings := make([]string, 0)
 	if !stats.HasImports {
 		warnings = append(warnings, fmt.Sprintf("no imports found for dependency %q", dependency))
 	}
 
-	dep := report.DependencyReport{
-		Language:             "python",
-		Name:                 dependency,
-		UsedExportsCount:     stats.UsedCount,
-		TotalExportsCount:    stats.TotalCount,
-		UsedPercent:          stats.UsedPercent,
-		EstimatedUnusedBytes: 0,
-		TopUsedSymbols:       stats.TopSymbols,
-		UsedImports:          stats.UsedImports,
-		UnusedImports:        stats.UnusedImports,
-	}
+	dep := shared.BuildDependencyReportFromStats(dependency, "python", stats)
 	if stats.WildcardImports > 0 {
 		dep.RiskCues = append(dep.RiskCues, report.RiskCue{
 			Code:     "wildcard-import",

@@ -24,17 +24,15 @@ func (a *Adapter) DetectWithConfidence(ctx context.Context, repoPath string) (la
 	}
 
 	const maxFiles = 1200
-	visited := 0
 	state := detectionWalkState{
 		repoPath:              repoPath,
 		roots:                 roots,
 		detection:             &detection,
-		visited:               &visited,
-		maxFiles:              maxFiles,
 		androidSpecificSignal: &androidSpecificSignal,
 	}
 	err := shared.WalkRepoFiles(ctx, repoPath, maxFiles, shouldSkipDir, func(path string, entry fs.DirEntry) error {
-		return walkKotlinAndroidDetectionEntry(path, entry, state)
+		updateKotlinAndroidDetection(path, entry, state)
+		return nil
 	})
 	if err != nil {
 		return language.Detection{}, err
@@ -52,24 +50,7 @@ type detectionWalkState struct {
 	repoPath              string
 	roots                 map[string]struct{}
 	detection             *language.Detection
-	visited               *int
-	maxFiles              int
 	androidSpecificSignal *bool
-}
-
-func walkKotlinAndroidDetectionEntry(path string, entry fs.DirEntry, state detectionWalkState) error {
-	if entry.IsDir() {
-		if shouldSkipDir(entry.Name()) {
-			return filepath.SkipDir
-		}
-		return nil
-	}
-	(*state.visited)++
-	if *state.visited > state.maxFiles {
-		return fs.SkipAll
-	}
-	updateKotlinAndroidDetection(path, entry, state)
-	return nil
 }
 
 func applyKotlinAndroidRootSignals(repoPath string, detection *language.Detection, roots map[string]struct{}) error {
@@ -134,9 +115,9 @@ func buildFileSignalsAndroidPlugin(repoPath, path string) bool {
 		err     error
 	)
 	if strings.TrimSpace(repoPath) != "" {
-		content, err = safeio.ReadFileUnder(repoPath, path)
+		content, err = safeio.ReadRegularFileUnderLimit(repoPath, path, shared.GradleManifestByteLimit)
 	} else {
-		content, err = safeio.ReadFile(path)
+		content, err = safeio.ReadRegularFileLimit(path, shared.GradleManifestByteLimit)
 	}
 	if err != nil {
 		return false
@@ -248,7 +229,7 @@ func shouldKeepRepoRootForPackageAnalysis(repoPath string) bool {
 func hasRootGradleDependencyDeclarations(repoPath string) bool {
 	for _, fileName := range []string{buildGradleName, buildGradleKTSName} {
 		path := filepath.Join(repoPath, fileName)
-		content, err := safeio.ReadFileUnder(repoPath, path)
+		content, err := safeio.ReadRegularFileUnderLimit(repoPath, path, shared.GradleManifestByteLimit)
 		if err != nil {
 			continue
 		}
@@ -302,11 +283,5 @@ func isSubPath(parent, child string) bool {
 	parent = filepath.Clean(parent)
 	child = filepath.Clean(child)
 	rel, err := filepath.Rel(parent, child)
-	if err != nil {
-		return false
-	}
-	if rel == "." || rel == ".." {
-		return false
-	}
-	return !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return err == nil && rel != "." && shared.IsPathWithin(parent, child)
 }

@@ -84,7 +84,7 @@ func TestPowerShellAdapterAnalyseNoFilesAndNoDeclarationsWarnings(t *testing.T) 
 }
 
 func TestPowerShellReportHelpersCoverNilAndEmptyBranches(t *testing.T) {
-	if got := sortedDependencyUnion(); len(got) != 0 {
+	if got := shared.SortedDependencyUnion(); len(got) != 0 {
 		t.Fatalf("expected empty dependency union for empty maps, got %#v", got)
 	}
 	if got := buildPowerShellDependencyProvenance(powerShellDependencySource{}); got != nil {
@@ -115,7 +115,7 @@ func TestPowerShellReportHelpersCoverNilAndEmptyBranches(t *testing.T) {
 	}
 }
 
-func writePowerShellFile(t *testing.T, path string, content string) {
+func writePowerShellFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)

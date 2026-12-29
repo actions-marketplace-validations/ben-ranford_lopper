@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/ben-ranford/lopper/internal/gitexec"
@@ -20,20 +21,29 @@ import (
 )
 
 var (
-	resolveGitBinaryPath = gitexec.ResolveBinaryPath
+	resolveGitBinaryPath = resolveProofGitBinaryPath
 	removeAll            = os.RemoveAll
 	mkdirTemp            = os.MkdirTemp
-	readFileUnder        = safeio.ReadFileUnder
-	statFile             = os.Stat
-	absPath              = filepath.Abs
+	readFileUnder        = func(rootDir, targetPath string) ([]byte, error) {
+		const maxFixtureBytes = 32 << 20
+		return safeio.ReadRegularFileUnderLimit(rootDir, targetPath, maxFixtureBytes)
+	}
+	statFile = os.Stat
+	absPath  = filepath.Abs
 )
 
 const (
 	buildVCSFlag            = "-buildvcs=false"
 	regressionProofBuildTag = "regressionproof"
+	proofStatusWriteError   = "write regression proof status: %v\n"
 )
 
 type testAction string
+
+type declaredTestResult struct {
+	action testAction
+	output []byte
+}
 
 const (
 	testActionPass testAction = "pass"
@@ -54,26 +64,6 @@ type confinedWriteRoot interface {
 
 var openWriteRoot = func(rootDir string) (confinedWriteRoot, error) {
 	return safeio.OpenWriteRoot(rootDir)
-}
-
-type execRunner struct{}
-
-func (*execRunner) Run(ctx context.Context, name string, args []string, dir string, env []string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Dir = dir
-	if len(env) > 0 {
-		cmd.Env = env
-	}
-	var stdout bytes.Buffer
-	var stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	output := append(stdout.Bytes(), stderr.Bytes()...)
-	if err != nil {
-		return output, &commandError{name: name, args: args, output: output, err: err}
-	}
-	return output, nil
 }
 
 type commandError struct {
@@ -98,6 +88,7 @@ func (e *commandError) Unwrap() error {
 type runner struct {
 	stderr      io.Writer
 	execCommand func(context.Context, string, []string, string, []string) ([]byte, error)
+	allocations map[string]proofAllocation
 }
 
 func main() {
@@ -105,8 +96,7 @@ func main() {
 }
 
 func run(args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	execRunner := &execRunner{}
-	r := &runner{stderr: stderr, execCommand: execRunner.Run}
+	r := &runner{stderr: stderr}
 	return r.run(args, getenv, stdout)
 }
 
@@ -122,8 +112,12 @@ func (r *runner) run(args []string, getenv func(string) string, stdout io.Writer
 	baseSHA := fs.String("base-sha", strings.TrimSpace(getenv("PR_BASE_SHA")), "pull request base SHA")
 	bodyFile := fs.String("body-file", strings.TrimSpace(getenv("PR_BODY_FILE")), "path to a file containing the pull request body")
 	exemptionLabel := fs.String("regression-exempt-label", exemptionLabelDefault, "whether the pull request has the maintainer-controlled regression-exempt label")
+	targetOS := fs.String("target-os", "", "select declarations for the required linux, windows or darwin proof job")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if err := validateProofTarget(*targetOS); err != nil {
+		return writeError(r.stderr, "%v\n", err)
 	}
 	hasExemptionLabel, err := prmetadata.ParseRegressionExemptionLabel(*exemptionLabel)
 	if err != nil {
@@ -144,13 +138,13 @@ func (r *runner) run(args []string, getenv func(string) string, stdout io.Writer
 	}
 	if !prmetadata.IsFixTitle(*title) {
 		if _, writeErr := fmt.Fprintln(stdout, "Regression proof skipped: non-fix PR."); writeErr != nil {
-			return writeError(r.stderr, "write regression proof status: %v\n", writeErr)
+			return writeError(r.stderr, proofStatusWriteError, writeErr)
 		}
 		return 0
 	}
 	if metadata.ExemptionReason != "" {
 		if _, writeErr := fmt.Fprintf(stdout, "Regression proof exempted by regression-exempt label: %s\n", metadata.ExemptionReason); writeErr != nil {
-			return writeError(r.stderr, "write regression proof status: %v\n", writeErr)
+			return writeError(r.stderr, proofStatusWriteError, writeErr)
 		}
 		return 0
 	}
@@ -163,8 +157,21 @@ func (r *runner) run(args []string, getenv func(string) string, stdout io.Writer
 	if err != nil {
 		return writeError(r.stderr, "resolve repo root: %v\n", err)
 	}
+	declarations, err := selectTargetDeclarations(repoAbs, metadata.Declarations, *targetOS)
+	if err != nil {
+		return writeError(r.stderr, "%v\n", err)
+	}
+	if len(declarations) == 0 {
+		if _, err := fmt.Fprintf(stdout, "No regression declarations assigned to %s; the other required native proof job must verify them.\n", *targetOS); err != nil {
+			return writeError(r.stderr, proofStatusWriteError, err)
+		}
+		return 0
+	}
+	if err := requireNativeProofTarget(*targetOS); err != nil {
+		return writeError(r.stderr, "%v\n", err)
+	}
 	ctx := context.Background()
-	if err := r.prove(ctx, repoAbs, strings.TrimSpace(*baseSHA), metadata.Declarations, stdout); err != nil {
+	if err := r.prove(ctx, repoAbs, strings.TrimSpace(*baseSHA), declarations, stdout); err != nil {
 		return writeError(r.stderr, "%v\n", err)
 	}
 	return 0
@@ -182,13 +189,13 @@ func readBody(bodyFile string, getenv func(string) string) (string, error) {
 }
 
 func (r *runner) prove(ctx context.Context, repoRoot, baseSHA string, declarations []prmetadata.RegressionDeclaration, stdout io.Writer) error {
-	mergeBase, err := r.gitOutput(ctx, repoRoot, "merge-base", baseSHA, "HEAD")
+	mergeBase, err := r.gitOutput(ctx, repoRoot, "merge-base", "--", baseSHA, "HEAD")
 	if err != nil {
 		return fmt.Errorf("resolve merge base: %w", err)
 	}
 	mergeBase = strings.TrimSpace(mergeBase)
-	if mergeBase == "" {
-		return errors.New("resolve merge base: git returned an empty commit")
+	if !gitexec.ValidObjectID(mergeBase) {
+		return errors.New("resolve merge base: git must return one full commit OID")
 	}
 
 	changedFiles, err := r.changedFiles(ctx, repoRoot, mergeBase)
@@ -220,7 +227,7 @@ func (r *runner) prove(ctx context.Context, repoRoot, baseSHA string, declaratio
 		if err := r.compilePackage(ctx, worktreeRoot, declaration.PackagePath); err != nil {
 			return finish(fmt.Errorf("base regression test package %s must compile before proof: %w", declaration.PackagePath, err))
 		}
-		if err := r.expectFailure(ctx, worktreeRoot, basePackage, declaration); err != nil {
+		if err := r.expectFailure(ctx, worktreeRoot, basePackage, declaration, stdout); err != nil {
 			return finish(err)
 		}
 		headPackage, err := r.resolvePackage(ctx, repoRoot, declaration.PackagePath)
@@ -233,7 +240,7 @@ func (r *runner) prove(ctx context.Context, repoRoot, baseSHA string, declaratio
 		if err := r.expectPass(ctx, repoRoot, headPackage, declaration); err != nil {
 			return finish(err)
 		}
-		if _, writeErr := fmt.Fprintf(stdout, "Regression proof verified: %s::%s\n", declaration.PackagePath, declaration.TestName); writeErr != nil {
+		if _, writeErr := fmt.Fprintf(stdout, "Regression proof verified: %s::%s runner=%s/%s base=fail head=pass base_commit=%s\n", declaration.PackagePath, declaration.TestName, runtime.GOOS, runtime.GOARCH, mergeBase); writeErr != nil {
 			return finish(writeErr)
 		}
 	}
@@ -304,7 +311,11 @@ func (r *runner) createBaseWorktree(ctx context.Context, repoRoot, mergeBase str
 		return "", nil, fmt.Errorf("create worktree parent: %w", err)
 	}
 	worktreePath := filepath.Join(worktreeParent, "base")
+	if err := r.ownProofAllocation(repoRoot, worktreeParent, worktreePath, proofWorktree); err != nil {
+		return "", nil, errors.Join(err, removeAll(worktreeParent))
+	}
 	if _, err := r.runGit(ctx, repoRoot, "worktree", "add", "--detach", worktreePath, mergeBase); err != nil {
+		delete(r.allocations, worktreePath)
 		if removeErr := removeAll(worktreeParent); removeErr != nil {
 			err = errors.Join(err, fmt.Errorf("remove failed worktree parent: %w", removeErr))
 		}
@@ -313,6 +324,7 @@ func (r *runner) createBaseWorktree(ctx context.Context, repoRoot, mergeBase str
 
 	cleanup := func() error {
 		_, removeWorktreeErr := r.runGit(context.Background(), repoRoot, "worktree", "remove", "--force", worktreePath)
+		delete(r.allocations, worktreePath)
 		removeParentErr := removeAll(worktreeParent)
 		return errors.Join(removeWorktreeErr, removeParentErr)
 	}
@@ -352,7 +364,7 @@ func copyProofFiles(headRoot, baseRoot string, files []string) (returnErr error)
 
 func (r *runner) resolvePackage(ctx context.Context, repoRoot, packagePath string) (string, error) {
 	args := []string{"list", buildVCSFlag, "-tags", regressionProofBuildTag, "-f", "{{.ImportPath}}", packagePath}
-	output, err := r.execCommand(ctx, "go", args, repoRoot, os.Environ())
+	output, err := r.runGo(ctx, repoRoot, args)
 	if err != nil {
 		return "", fmt.Errorf("resolve regression-test package %s: %w", packagePath, err)
 	}
@@ -381,18 +393,22 @@ func (r *runner) compilePackage(ctx context.Context, repoRoot, packagePath strin
 	}()
 
 	testBinaryPath := filepath.Join(testBinaryDir, "test-binary")
-	_, err = r.execCommand(ctx, "go", regressionProofGoTestArgs("-c", "-o", testBinaryPath, packagePath), repoRoot, os.Environ())
+	if err := r.ownProofAllocation(repoRoot, testBinaryDir, testBinaryPath, proofCompileOutput); err != nil {
+		return err
+	}
+	defer delete(r.allocations, testBinaryPath)
+	_, err = r.runGo(ctx, repoRoot, regressionProofGoTestArgs("-c", "-o", testBinaryPath, packagePath))
 	return err
 }
 
-func (r *runner) expectFailure(ctx context.Context, repoRoot, expectedPackage string, declaration prmetadata.RegressionDeclaration) error {
-	action, err := r.runDeclaredTest(ctx, repoRoot, expectedPackage, declaration)
+func (r *runner) expectFailure(ctx context.Context, repoRoot, expectedPackage string, declaration prmetadata.RegressionDeclaration, stdout io.Writer) error {
+	result, err := r.runDeclaredTest(ctx, repoRoot, expectedPackage, declaration)
 	if err != nil {
 		return fmt.Errorf("run base regression test %s::%s: %w", declaration.PackagePath, declaration.TestName, err)
 	}
-	switch action {
+	switch result.action {
 	case testActionFail:
-		return nil
+		return writeBaseFailureOutput(stdout, declaration, result.output)
 	case testActionSkip:
 		return fmt.Errorf("base regression test must fail instead of skip: %s::%s", declaration.PackagePath, declaration.TestName)
 	case testActionPass:
@@ -401,34 +417,48 @@ func (r *runner) expectFailure(ctx context.Context, repoRoot, expectedPackage st
 	return fmt.Errorf("base regression test finished without a recognized outcome: %s::%s", declaration.PackagePath, declaration.TestName)
 }
 
+func writeBaseFailureOutput(stdout io.Writer, declaration prmetadata.RegressionDeclaration, output []byte) error {
+	if _, err := fmt.Fprintf(stdout, "Expected base failure: %s::%s\n", declaration.PackagePath, declaration.TestName); err != nil {
+		return fmt.Errorf("write base regression failure status: %w", err)
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		// Escape controls and hashes so modern and legacy workflow commands stay literal.
+		quoted := strings.ReplaceAll(strconv.Quote(line), "#", `\x23`)
+		if _, err := fmt.Fprintf(stdout, "base-test-output: %s\n", quoted); err != nil {
+			return fmt.Errorf("write base regression failure output: %w", err)
+		}
+	}
+	return nil
+}
+
 func (r *runner) expectPass(ctx context.Context, repoRoot, expectedPackage string, declaration prmetadata.RegressionDeclaration) error {
-	action, err := r.runDeclaredTest(ctx, repoRoot, expectedPackage, declaration)
+	result, err := r.runDeclaredTest(ctx, repoRoot, expectedPackage, declaration)
 	if err != nil {
 		return fmt.Errorf("pull request regression test must pass on head for %s::%s: %w", declaration.PackagePath, declaration.TestName, err)
 	}
-	if action == testActionSkip {
+	if result.action == testActionSkip {
 		return fmt.Errorf("pull request regression test must pass instead of skip on head for %s::%s", declaration.PackagePath, declaration.TestName)
 	}
-	if action != testActionPass {
+	if result.action != testActionPass {
 		return fmt.Errorf("pull request regression test must pass on head for %s::%s", declaration.PackagePath, declaration.TestName)
 	}
 	return nil
 }
 
-func (r *runner) runDeclaredTest(ctx context.Context, repoRoot, expectedPackage string, declaration prmetadata.RegressionDeclaration) (testAction, error) {
-	output, err := r.execCommand(ctx, "go", regressionProofGoTestArgs("-count=1", "-json", "-run", "^"+declaration.TestName+"$", declaration.PackagePath), repoRoot, os.Environ())
+func (r *runner) runDeclaredTest(ctx context.Context, repoRoot, expectedPackage string, declaration prmetadata.RegressionDeclaration) (declaredTestResult, error) {
+	output, err := r.runGo(ctx, repoRoot, regressionProofGoTestArgs("-count=1", "-json", "-run", "^"+declaration.TestName+"$", declaration.PackagePath))
 	action, parseErr := parseDeclaredTestAction(output, expectedPackage, declaration.TestName)
 	if parseErr != nil {
 		if err != nil {
-			return "", errors.Join(err, parseErr)
+			return declaredTestResult{}, errors.Join(err, parseErr)
 		}
-		return "", parseErr
+		return declaredTestResult{}, parseErr
 	}
 	var exitErr *exec.ExitError
-	if err != nil && !errors.As(err, &exitErr) {
-		return "", err
+	if err != nil && (action == testActionPass || !errors.As(err, &exitErr)) {
+		return declaredTestResult{}, err
 	}
-	return action, nil
+	return declaredTestResult{action: action, output: output}, nil
 }
 
 func regressionProofGoTestArgs(args ...string) []string {
@@ -469,16 +499,6 @@ func parseDeclaredTestAction(output []byte, expectedPackage, testName string) (t
 func (r *runner) gitOutput(ctx context.Context, repoRoot string, args ...string) (string, error) {
 	output, err := r.runGit(ctx, repoRoot, args...)
 	return string(output), err
-}
-
-func (r *runner) runGit(ctx context.Context, repoRoot string, args ...string) ([]byte, error) {
-	gitPath, err := resolveGitBinaryPath()
-	if err != nil {
-		return nil, err
-	}
-	fullArgs := append(gitexec.SafeConfigArgs(), "-C", repoRoot)
-	fullArgs = append(fullArgs, args...)
-	return r.execCommand(ctx, gitPath, fullArgs, repoRoot, gitexec.SanitizedEnv())
 }
 
 func writeError(stderr io.Writer, format string, args ...any) int {

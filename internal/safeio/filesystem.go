@@ -151,9 +151,9 @@ func OpenOrCreatePinnedDirectory(root Root, parentPath, name string, perm os.Fil
 // name without following untrusted symlinks. It returns the opened ancestor,
 // that ancestor's canonical path, and any remaining missing path components.
 func OpenRootExistingAncestorNoFollow(name string) (Root, string, []string, error) {
-	return openRootExistingAncestorNoFollowWith(name, fileSystem.Abs, filepath.Rel, fileSystem.OpenRoot, func(root Root, childName, requestedPath string) (Root, string, error) {
+	return openRootPathWith(name, fileSystem.Abs, filepath.Rel, fileSystem.OpenRoot, func(root Root, childName, requestedPath string) (Root, string, error) {
 		return openRootChildPinnedWith(root, childName, requestedPath, fileSystem.OpenRootNoFollow, os.Stat, os.SameFile)
-	})
+	}, allowMissingRootSuffix)
 }
 
 type osFileSystem struct{}
@@ -178,42 +178,44 @@ func (f *osFileSystem) OpenRootNoFollow(name string) (Root, error) {
 	return openRootNoFollowWith(name, f.Abs, filepath.Rel, f.OpenRoot, f.openRootChildPinned)
 }
 
+type rootPathPolicy uint8
+
+const (
+	requireRootPath rootPathPolicy = iota
+	allowMissingRootSuffix
+)
+
 func openRootNoFollowWith(name string, absFn func(string) (string, error), relFn func(string, string) (string, error), openRootFn func(string) (Root, error), openRootChildFn func(Root, string, string) (Root, string, error)) (Root, error) {
+	root, _, _, err := openRootPathWith(name, absFn, relFn, openRootFn, openRootChildFn, requireRootPath)
+	return root, err
+}
+
+// openRootPathWith owns the volume-root setup and handle transfers for both
+// strict traversal and traversal that may stop at a missing suffix.
+func openRootPathWith(name string, absFn func(string) (string, error), relFn func(string, string) (string, error), openRootFn func(string) (Root, error), openRootChildFn func(Root, string, string) (Root, string, error), policy rootPathPolicy) (Root, string, []string, error) {
 	absName, err := absFn(name)
 	if err != nil {
-		return nil, err
+		return nil, "", nil, err
 	}
-
 	volumeRoot := filepath.VolumeName(absName) + string(os.PathSeparator)
 	rel, err := relFn(volumeRoot, absName)
 	if err != nil {
-		return nil, err
+		return nil, "", nil, err
 	}
 	root, err := openRootFn(volumeRoot)
 	if err != nil {
-		return nil, err
+		return nil, "", nil, err
 	}
 	if rel == "." {
-		return root, nil
+		return root, volumeRoot, nil, nil
 	}
-
-	currentPath := volumeRoot
-	for _, part := range strings.Split(rel, string(os.PathSeparator)) {
-		if part == "" || part == "." {
-			continue
-		}
-		requestedPath := filepath.Join(currentPath, part)
-		next, nextPath, err := openRootChildFn(root, part, requestedPath)
-		if err != nil {
-			return nil, closeRootWithError(root, err)
-		}
-		if err := root.Close(); err != nil {
-			return nil, closeRootWithError(next, err)
-		}
-		root = next
-		currentPath = nextPath
+	var parts []string
+	if policy == allowMissingRootSuffix {
+		_, parts = splitPinnedPath(rel)
+	} else {
+		parts = strings.Split(rel, string(os.PathSeparator))
 	}
-	return root, nil
+	return openRootPathComponents(root, volumeRoot, parts, openRootChildFn, policy)
 }
 
 func (f *osFileSystem) openRootChildPinned(root Root, name, requestedPath string) (Root, string, error) {
@@ -238,7 +240,7 @@ func openRootChildPinnedWith(root Root, name, requestedPath string, openRootNoFo
 	return openPinnedRootAliasWith(targetPath, requestedPath, openRootNoFollowFn, statFn, sameFileFn)
 }
 
-func openPinnedRootAliasWith(targetPath string, requestedPath string, openRootNoFollowFn func(string) (Root, error), statFn func(string) (fs.FileInfo, error), sameFileFn func(fs.FileInfo, fs.FileInfo) bool) (Root, string, error) {
+func openPinnedRootAliasWith(targetPath, requestedPath string, openRootNoFollowFn func(string) (Root, error), statFn func(string) (fs.FileInfo, error), sameFileFn func(fs.FileInfo, fs.FileInfo) bool) (Root, string, error) {
 	next, err := openRootNoFollowFn(targetPath)
 	if err != nil {
 		return nil, "", err
@@ -273,27 +275,9 @@ func trustedRootAliasTarget(requestedPath string) (string, bool) {
 }
 
 func openValidatedChildRoot(root Root, name, path string, infoFn func() (fs.FileInfo, error), symlinkMessage, notDirMessage, changedMessage string) (Root, error) {
-	info, err := infoFn()
+	next, err := openValidatedRoot(root, name, path, infoFn, rootValidationMessages{symlinkMessage, notDirMessage, changedMessage}, closeRootWithError)
 	if err != nil {
 		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s: %s", symlinkMessage, path)
-	}
-	if !info.IsDir() {
-		return nil, fmt.Errorf("%s: %s", notDirMessage, path)
-	}
-
-	next, err := root.OpenRoot(name)
-	if err != nil {
-		return nil, err
-	}
-	openedInfo, err := next.Lstat(".")
-	if err != nil {
-		return nil, closeRootWithError(next, err)
-	}
-	if !os.SameFile(info, openedInfo) {
-		return nil, closeRootWithError(next, fmt.Errorf("%s: %s", changedMessage, path))
 	}
 	return rootWithName(next, path), nil
 }
@@ -302,49 +286,41 @@ func openRootChildNoFollow(root Root, name, path string) (Root, error) {
 	return openValidatedChildRoot(root, name, path, func() (fs.FileInfo, error) { return root.Lstat(name) }, "root contains symlink", "root is not a directory", "root changed while opening")
 }
 
-func openRootExistingAncestorNoFollowWith(name string, absFn func(string) (string, error), relFn func(string, string) (string, error), openRootFn func(string) (Root, error), openRootChildFn func(Root, string, string) (Root, string, error)) (Root, string, []string, error) {
-	absName, err := absFn(name)
-	if err != nil {
-		return nil, "", nil, err
-	}
-
-	volumeRoot := filepath.VolumeName(absName) + string(os.PathSeparator)
-	rel, err := relFn(volumeRoot, absName)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	root, err := openRootFn(volumeRoot)
-	if err != nil {
-		return nil, "", nil, err
-	}
-	if rel == "." {
-		return root, volumeRoot, nil, nil
-	}
-	_, parts := splitPinnedPath(rel)
-	return openExistingRootAncestors(root, volumeRoot, parts, openRootChildFn)
-}
-
-func openExistingRootAncestors(root Root, currentPath string, parts []string, openRootChildFn func(Root, string, string) (Root, string, error)) (Root, string, []string, error) {
+func openRootPathComponents(root Root, currentPath string, parts []string, openRootChildFn func(Root, string, string) (Root, string, error), policy rootPathPolicy) (Root, string, []string, error) {
 	for idx, part := range parts {
-		requestedPath := filepath.Join(currentPath, part)
-		exists, err := rootChildExists(root, part)
+		if part == "" || part == "." {
+			continue
+		}
+		nextRoot, nextPath, missingSuffix, done, err := openRootPathComponent(root, currentPath, parts, idx, part, openRootChildFn, policy)
 		if err != nil {
-			return nil, "", nil, closeRootWithError(root, err)
+			return nil, "", nil, err
 		}
-		if !exists {
-			return root, currentPath, parts[idx:], nil
+		root, currentPath = nextRoot, nextPath
+		if done {
+			return root, currentPath, missingSuffix, nil
 		}
-		next, nextPath, err := openRootChildFn(root, part, requestedPath)
-		if err != nil {
-			return nil, "", nil, closeRootWithError(root, err)
-		}
-		if err := root.Close(); err != nil {
-			return nil, "", nil, closeRootWithError(next, err)
-		}
-		root = next
-		currentPath = nextPath
 	}
 	return root, currentPath, nil, nil
+}
+
+func openRootPathComponent(root Root, currentPath string, parts []string, idx int, part string, openRootChildFn func(Root, string, string) (Root, string, error), policy rootPathPolicy) (Root, string, []string, bool, error) {
+	if policy == allowMissingRootSuffix {
+		exists, err := rootChildExists(root, part)
+		if err != nil {
+			return nil, "", nil, false, closeRootWithError(root, err)
+		}
+		if !exists {
+			return root, currentPath, parts[idx:], true, nil
+		}
+	}
+	next, nextPath, err := openRootChildFn(root, part, filepath.Join(currentPath, part))
+	if err != nil {
+		return nil, "", nil, false, closeRootWithError(root, err)
+	}
+	if err := root.Close(); err != nil {
+		return nil, "", nil, false, closeRootWithError(next, err)
+	}
+	return next, nextPath, nil, false, nil
 }
 
 func rootChildExists(root Root, name string) (bool, error) {
@@ -421,6 +397,26 @@ func OpenPinnedFile(root Root, name string) (_ File, err error) {
 	return &pinnedFile{File: file, roots: roots}, nil
 }
 
+// OpenPinnedRegularFile opens a rooted leaf without waiting on FIFO-like
+// objects and returns it only when the descriptor is the same regular file
+// observed before the open. It is intended for strict readers that must not
+// let a replaced special file block before descriptor validation.
+func OpenPinnedRegularFile(root Root, name string) (_ File, err error) {
+	cleanName, parts := splitPinnedPath(name)
+	if len(parts) <= 1 {
+		return openPinnedRegularChildAtPath(root, cleanName, cleanName)
+	}
+	roots, leafRoot, leafName, leafPath, err := openPinnedAncestors(root, parts)
+	if err != nil {
+		return nil, err
+	}
+	file, err := openPinnedRegularChildAtPath(leafRoot, leafName, leafPath)
+	if err != nil {
+		return nil, closeRootsWithError(roots, err)
+	}
+	return &pinnedFile{File: file, roots: roots}, nil
+}
+
 func OpenPinnedDirectory(root Root, name string) (_ ReadDirFile, err error) {
 	file, roots, err := openPinnedPath(root, name, pinnedChildExpectDirectory)
 	if err != nil {
@@ -493,7 +489,7 @@ func splitPinnedPath(name string) (string, []string) {
 	return cleanName, parts
 }
 
-func openPinnedAncestors(root Root, parts []string) (_ []Root, _ Root, _ string, _ string, err error) {
+func openPinnedAncestors(root Root, parts []string) (_ []Root, _ Root, _, _ string, err error) {
 	opened := make([]Root, 0, len(parts)-1)
 	current := root
 	currentPath := ""
@@ -544,6 +540,43 @@ func openPinnedChildAtPath(root Root, name, path string, kind pinnedChildKind) (
 		return nil, closeFileWithError(file, fs.ErrInvalid)
 	}
 	if kind == pinnedChildExpectDirectory && !openedInfo.IsDir() {
+		return nil, closeFileWithError(file, fs.ErrInvalid)
+	}
+	if !os.SameFile(info, openedInfo) {
+		return nil, closeFileWithError(file, fmt.Errorf("path changed while opening: %s", path))
+	}
+	return file, nil
+}
+
+func openPinnedRegularChildAtPath(root Root, name, path string) (_ File, err error) {
+	return openPinnedRegularChildAtPathWithFlags(root, name, path, regularReadOpenFlags)
+}
+
+func openPinnedRegularChildAtPathWithFlags(root Root, name, path string, openFlags func() (int, error)) (_ File, err error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, &targetPathSymlinkError{path: path}
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fs.ErrInvalid
+	}
+
+	flags, err := openFlags()
+	if err != nil {
+		return nil, err
+	}
+	file, err := root.OpenFile(name, flags, 0)
+	if err != nil {
+		return nil, normalizePathEscapesRootError(path, err)
+	}
+	openedInfo, err := file.Stat()
+	if err != nil {
+		return nil, closeFileWithError(file, err)
+	}
+	if !openedInfo.Mode().IsRegular() {
 		return nil, closeFileWithError(file, fs.ErrInvalid)
 	}
 	if !os.SameFile(info, openedInfo) {
@@ -840,27 +873,16 @@ func restoreQuarantinedPathNoReplace(root Root, stagedRel, originalRel, message 
 }
 
 func restoreQuarantinedPathNoReplaceByCopy(root Root, stagedRel, originalRel, message string, expected fs.FileInfo, linkErr error) (restored, retained bool, returnErr error) {
-	source, err := OpenPinnedFile(root, stagedRel)
+	source, err := openQuarantinedCopySource(root, stagedRel, originalRel, message, expected, linkErr)
 	if err != nil {
-		return false, false, errors.Join(fmt.Errorf("%s: %s", message, originalRel), errIdentityBoundLinkUnavailable, linkErr, err)
+		return false, false, err
 	}
 	defer func() {
 		returnErr = errors.Join(returnErr, source.Close())
 	}()
-	if _, err := validateLiveSourceInfo(source, stagedRel, expected, message); err != nil {
-		return false, false, errors.Join(fmt.Errorf("%s: %s", message, originalRel), errIdentityBoundLinkUnavailable, linkErr, err)
-	}
-
-	target, err := root.OpenFile(originalRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, chmodSupportedMode(expected.Mode()))
+	target, createdInfo, err := createQuarantinedCopyTarget(root, originalRel, message, expected, linkErr)
 	if err != nil {
-		return false, false, errors.Join(fmt.Errorf("%s: %s", message, originalRel), errIdentityBoundLinkUnavailable, linkErr, err)
-	}
-	createdInfo, err := target.Stat()
-	if err != nil {
-		// No identity is available for the exclusively created path. A concurrent
-		// replacement between the failed Stat and any path lookup must never be
-		// removed as if it were our candidate.
-		return false, false, closeCreatedFileWithoutIdentity(target, err)
+		return false, false, err
 	}
 	cleanupCreated := true
 	defer func() {
@@ -868,13 +890,56 @@ func restoreQuarantinedPathNoReplaceByCopy(root Root, stagedRel, originalRel, me
 			returnErr = errors.Join(returnErr, cleanupAtomicTempFileIfMatches(root, originalRel, createdInfo))
 		}
 	}()
+	createdInfo, cleanupCreated, err = copyIntoQuarantinedTarget(target, source, root, originalRel, message, expected, createdInfo)
+	if err != nil {
+		return false, false, err
+	}
+	if err := validateQuarantinedCopyPublication(root, source, stagedRel, originalRel, message, expected, createdInfo); err != nil {
+		return false, false, err
+	}
+	// Without a hard link, a path-only check of originalRel cannot bind the
+	// staged source to that copy. Retain staging so a writer that replaces the
+	// copy immediately after this check cannot cause us to delete the source.
+	return true, true, nil
+}
+
+func openQuarantinedCopySource(root Root, stagedRel, originalRel, message string, expected fs.FileInfo, linkErr error) (result File, returnErr error) {
+	source, err := OpenPinnedFile(root, stagedRel)
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("%s: %s", message, originalRel), errIdentityBoundLinkUnavailable, linkErr, err)
+	}
+	defer func() {
+		if returnErr != nil {
+			returnErr = errors.Join(returnErr, source.Close())
+		}
+	}()
+	if _, err := validateLiveSourceInfo(source, stagedRel, expected, message); err != nil {
+		return nil, errors.Join(fmt.Errorf("%s: %s", message, originalRel), errIdentityBoundLinkUnavailable, linkErr, err)
+	}
+	return source, nil
+}
+
+func createQuarantinedCopyTarget(root Root, originalRel, message string, expected fs.FileInfo, linkErr error) (File, fs.FileInfo, error) {
+	target, err := root.OpenFile(originalRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, chmodSupportedMode(expected.Mode()))
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("%s: %s", message, originalRel), errIdentityBoundLinkUnavailable, linkErr, err)
+	}
+	createdInfo, err := target.Stat()
+	if err != nil {
+		// Without an identity, a concurrent replacement must never be removed as our candidate.
+		return nil, nil, closeCreatedFileWithoutIdentity(target, err)
+	}
+	return target, createdInfo, nil
+}
+
+func copyIntoQuarantinedTarget(target, source File, root Root, originalRel, message string, expected, createdInfo fs.FileInfo) (fs.FileInfo, bool, error) {
 	if _, err := io.Copy(target, source); err != nil {
 		if info, statErr := target.Stat(); statErr == nil {
 			createdInfo = info
 		} else {
 			err = errors.Join(err, statErr)
 		}
-		return false, false, closeFilePreservingPrimary(target, err)
+		return createdInfo, true, closeFilePreservingPrimary(target, err)
 	}
 	if err := target.Chmod(chmodSupportedMode(expected.Mode())); err != nil {
 		if info, statErr := target.Stat(); statErr == nil {
@@ -882,31 +947,31 @@ func restoreQuarantinedPathNoReplaceByCopy(root Root, stagedRel, originalRel, me
 		} else {
 			err = errors.Join(err, statErr)
 		}
-		return false, false, closeFilePreservingPrimary(target, err)
+		return createdInfo, true, closeFilePreservingPrimary(target, err)
 	}
 	refreshedInfo, err := target.Stat()
 	if err != nil {
-		cleanupCreated = false
-		return false, false, errors.Join(err, target.Close(), cleanupCreatedFileIfSameFile(root, originalRel, createdInfo, message))
+		return createdInfo, false, errors.Join(err, target.Close(), cleanupCreatedFileIfSameFile(root, originalRel, createdInfo, message))
 	}
 	createdInfo = refreshedInfo
 	if err := target.Close(); err != nil {
-		return false, false, err
+		return createdInfo, true, err
 	}
+	return createdInfo, true, nil
+}
+
+func validateQuarantinedCopyPublication(root Root, source File, stagedRel, originalRel, message string, expected, createdInfo fs.FileInfo) error {
 	if _, err := validateLiveSourceInfo(source, stagedRel, expected, message); err != nil {
-		return false, false, err
+		return err
 	}
 	restoredInfo, err := publishedRegularFileInfo(root, originalRel, message)
 	if err != nil {
-		return false, false, err
+		return err
 	}
 	if !sameRegularFile(createdInfo, restoredInfo) {
-		return false, false, fmt.Errorf("%s: %s", message, originalRel)
+		return fmt.Errorf("%s: %s", message, originalRel)
 	}
-	// Without a hard link, a path-only check of originalRel cannot bind the
-	// staged source to that copy. Retain staging so a writer that replaces the
-	// copy immediately after this check cannot cause us to delete the source.
-	return true, true, nil
+	return nil
 }
 
 func finishRestoredQuarantinedPath(root Root, stagedRel, message string, expected fs.FileInfo) (bool, error) {

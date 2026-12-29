@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ben-ranford/lopper/internal/analysis"
 	"github.com/ben-ranford/lopper/internal/dashboard"
 )
 
@@ -39,6 +40,10 @@ func (a *App) executeDashboard(ctx context.Context, req Request) (string, error)
 		RemediationRouter:          remediationRouter,
 	})
 
+	if req.Dashboard.Warn != nil && resolved.format != dashboard.FormatJSON {
+		warnDashboardChangedPackagesFallback(req.Dashboard.Warn, reportData.Repos)
+	}
+
 	reportData, err = a.applyDashboardBaselineIfNeeded(reportData, req.RepoPath, resolved, includeRemediationQueue)
 	if err != nil {
 		return "", err
@@ -48,11 +53,23 @@ func (a *App) executeDashboard(ctx context.Context, req Request) (string, error)
 		return "", err
 	}
 
+	a.appendDashboardNotificationWarnings(ctx, req.Dashboard.Warn, resolved, &reportData, analyses)
+
 	formatted, err := dashboard.FormatReport(reportData, resolved.format)
 	if err != nil {
 		return "", err
 	}
 	return persistDashboardOutput(formatted, resolved.outputPath, dashboardOutputTrustedRoots(executionPlan)...)
+}
+
+func warnDashboardChangedPackagesFallback(warn func(string), repos []dashboard.RepoResult) {
+	for _, repo := range repos {
+		for _, warning := range repo.Warnings {
+			if strings.HasPrefix(warning, analysis.ChangedPackagesFallbackWarningPrefix) {
+				warn(repo.Name + ": " + warning)
+			}
+		}
+	}
 }
 
 func dashboardRemediationRouter(base dashboard.RoutingOptions) func(dashboard.RepoInput, []dashboard.RemediationItem) []dashboard.RemediationItem {
@@ -107,16 +124,10 @@ func (a *App) applyDashboardBaselineIfNeeded(reportData dashboard.Report, repoPa
 	return dashboard.ApplyBaselineWithKeys(reportData, baseline, baselineKey, currentKey)
 }
 
+var dashboardBaselineWriter = newImmutableBaselineWriter("dashboard baseline", dashboard.SaveSnapshot, appendDashboardBaselineSaveWarning)
+
 func (a *App) saveDashboardBaselineIfNeeded(reportData dashboard.Report, repoPath string, resolved resolvedDashboardRequest, now time.Time) (dashboard.Report, error) {
-	return saveImmutableBaselineSnapshot(reportData, immutableBaselineSaveConfig[dashboard.Report]{
-		enabled:       resolved.saveBaseline,
-		repoPath:      repoPath,
-		req:           baselineKeyRequestFromDashboard(resolved),
-		keyName:       "dashboard baseline",
-		now:           now,
-		save:          dashboard.SaveSnapshot,
-		appendWarning: appendDashboardBaselineSaveWarning,
-	})
+	return dashboardBaselineWriter.saveIfNeeded(reportData, repoPath, baselineKeyRequestFromDashboard(resolved), resolved.saveBaseline, now)
 }
 
 func resolveDashboardBaselinePaths(repoPath string, resolved resolvedDashboardRequest) (string, string, string, bool, error) {

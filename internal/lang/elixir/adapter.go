@@ -35,8 +35,8 @@ func (a *Adapter) Analyse(ctx context.Context, req language.Request) (report.Res
 		GeneratedAt:   a.Clock(),
 		RepoPath:      repoPath,
 		Dependencies:  dependencies,
-		Warnings:      warnings,
-		Summary:       report.ComputeSummary(dependencies),
+		Warnings:      append(scan.warnings, warnings...),
+		Summary:       req.AdapterSummary(dependencies),
 		SchemaVersion: report.SchemaVersion,
 	}, nil
 }

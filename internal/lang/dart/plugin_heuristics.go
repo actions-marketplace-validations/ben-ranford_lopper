@@ -166,7 +166,7 @@ func resolvedFederatedFamilyRole(dependency string) (string, string) {
 	return dependency, federatedRoleApp
 }
 
-func relatedFederatedMembers(dependency string, family string, familyMembers map[string]string, candidates map[string]struct{}) []string {
+func relatedFederatedMembers(dependency, family string, familyMembers map[string]string, candidates map[string]struct{}) []string {
 	if len(familyMembers) == 0 {
 		return nil
 	}
@@ -191,7 +191,7 @@ func relatedFederatedMembers(dependency string, family string, familyMembers map
 	return related
 }
 
-func applyFederatedMetadata(info dependencyInfo, dependency string, family string, role string, related []string) dependencyInfo {
+func applyFederatedMetadata(info dependencyInfo, dependency, family, role string, related []string) dependencyInfo {
 	info.FederatedPlugin = true
 	info.FederatedFamily = family
 	info.FederatedRole = role
@@ -244,20 +244,27 @@ func federatedFamilyRole(dependency string) (string, string, bool) {
 }
 
 func hasPluginMetadataValue(value any) bool {
+	return hasPluginMetadataValueAtDepth(value, 0)
+}
+
+func hasPluginMetadataValueAtDepth(value any, depth int) bool {
+	if depth >= maxPluginMetadataDepth {
+		return false
+	}
 	switch typed := value.(type) {
 	case map[string]any:
-		return hasPluginMetadataStringMap(typed)
+		return hasPluginMetadataStringMapAtDepth(typed, depth+1)
 	case map[any]any:
-		return hasPluginMetadataAnyMap(typed)
+		return hasPluginMetadataAnyMapAtDepth(typed, depth+1)
 	case []any:
-		return hasPluginMetadataSlice(typed)
+		return hasPluginMetadataSliceAtDepth(typed, depth+1)
 	}
 	return false
 }
 
-func hasPluginMetadataStringMap(values map[string]any) bool {
+func hasPluginMetadataStringMapAtDepth(values map[string]any, depth int) bool {
 	for key, nested := range values {
-		if isPluginMetadataKey(key) || hasPluginMetadataValue(nested) {
+		if isPluginMetadataKey(key) || hasPluginMetadataValueAtDepth(nested, depth) {
 			return true
 		}
 	}
@@ -265,8 +272,12 @@ func hasPluginMetadataStringMap(values map[string]any) bool {
 }
 
 func hasPluginMetadataAnyMap(values map[any]any) bool {
+	return hasPluginMetadataAnyMapAtDepth(values, 0)
+}
+
+func hasPluginMetadataAnyMapAtDepth(values map[any]any, depth int) bool {
 	for key, nested := range values {
-		if isPluginMetadataKey(fmt.Sprint(key)) || hasPluginMetadataValue(nested) {
+		if isPluginMetadataKey(fmt.Sprint(key)) || hasPluginMetadataValueAtDepth(nested, depth) {
 			return true
 		}
 	}
@@ -274,8 +285,12 @@ func hasPluginMetadataAnyMap(values map[any]any) bool {
 }
 
 func hasPluginMetadataSlice(values []any) bool {
+	return hasPluginMetadataSliceAtDepth(values, 0)
+}
+
+func hasPluginMetadataSliceAtDepth(values []any, depth int) bool {
 	for _, item := range values {
-		if hasPluginMetadataValue(item) {
+		if hasPluginMetadataValueAtDepth(item, depth) {
 			return true
 		}
 	}

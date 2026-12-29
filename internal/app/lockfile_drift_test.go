@@ -239,6 +239,48 @@ func TestDetectLockfileDriftDotnetCentralProjectLockfilesAvoidRootMissingWarning
 	}
 }
 
+func TestPrepareLockfileManifestChangeCandidatesBoundsNestedDotnetDiscoveryAllocations(t *testing.T) {
+	assertNestedDotnetLockfileAllocationBound(t, "nested .NET discovery", 16, measurePreparedDotnetLockfileScanAllocs)
+}
+
+func assertNestedDotnetLockfileAllocationBound(t *testing.T, label string, maxMultiplier float64, measure func(*testing.T, string, []lockfileRule) float64) {
+	t.Helper()
+	rules := []lockfileRule{mustLockfileRule(t, ".NET", dotnetCentralManifest)}
+	smallRepo := newNestedDotnetCentralLockfileRepo(t, 8)
+	largeRepo := newNestedDotnetCentralLockfileRepo(t, 64)
+
+	smallAllocs := measure(t, smallRepo, rules)
+	largeAllocs := measure(t, largeRepo, rules)
+	t.Logf("%s allocations: depth 8=%.0f depth 64=%.0f", label, smallAllocs, largeAllocs)
+	if largeAllocs > smallAllocs*maxMultiplier {
+		t.Fatalf("expected bounded %s allocation growth, got depth 8=%.0f depth 64=%.0f", label, smallAllocs, largeAllocs)
+	}
+}
+
+func newNestedDotnetCentralLockfileRepo(t *testing.T, depth int) string {
+	t.Helper()
+	repo := t.TempDir()
+	dir := repo
+	manifest := "<Project><ItemGroup><PackageVersion Include=\"Newtonsoft.Json\" Version=\"13.0.3\" /></ItemGroup></Project>\n"
+	for range depth {
+		writeFile(t, filepath.Join(dir, dotnetCentralManifest), manifest)
+		writeFile(t, filepath.Join(dir, "project", dotnetProjectManifest), "<Project></Project>\n")
+		writeFile(t, filepath.Join(dir, "project", dotnetLockfileName), "{}\n")
+		dir = filepath.Join(dir, "nested")
+	}
+	return repo
+}
+
+func measurePreparedDotnetLockfileScanAllocs(t *testing.T, repo string, rules []lockfileRule) float64 {
+	t.Helper()
+	return testing.AllocsPerRun(3, func() {
+		_, _, err := prepareLockfileManifestChangeCandidates(context.Background(), repo, rules)
+		if err != nil {
+			t.Fatalf("prepare lockfile manifest change candidates: %v", err)
+		}
+	})
+}
+
 func TestDetectLockfileDriftDotnetCentralProjectLockfileManifestChange(t *testing.T) {
 	t.Run("warns when central manifest changes without project lockfile changes", func(t *testing.T) {
 		repo := t.TempDir()
@@ -1591,33 +1633,41 @@ func TestScanLockfileDriftMissingRepoPath(t *testing.T) {
 	}
 }
 
-func TestGitHelperErrors(t *testing.T) {
-	repo := t.TempDir()
-	if _, err := gitUntrackedFiles(context.Background(), repo); err == nil {
-		t.Fatalf("expected untracked files command to fail outside git repo")
-	}
-	isWorktree, err := isGitWorktree(context.Background(), repo)
-	if err != nil {
-		t.Fatalf("detect non-git worktree: %v", err)
-	}
-	if isWorktree {
-		t.Fatalf("expected non-git temp dir to not be worktree")
+func TestGitHelpersOutsideWorktree(t *testing.T) {
+	for name, ctx := range map[string]context.Context{
+		"nil context":        nil,
+		"background context": context.Background(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := t.TempDir()
+			if _, err := gitUntrackedFiles(ctx, repo); err == nil {
+				t.Fatal("expected untracked files command to fail outside git repo")
+			}
+			isWorktree, err := isGitWorktree(ctx, repo)
+			if err != nil {
+				t.Fatalf("detect non-git worktree: %v", err)
+			}
+			if isWorktree {
+				t.Fatal("expected non-git temp dir to not be worktree")
+			}
+		})
 	}
 }
 
-func TestGitHelperNilContextErrors(t *testing.T) {
+func TestGitHelpersCancelledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
 	repo := t.TempDir()
-	//nolint:staticcheck // Deliberate nil context validation coverage.
-	if _, err := gitUntrackedFiles(nil, repo); err == nil {
-		t.Fatalf("expected untracked files command with nil context to fail outside git repo")
+	if _, err := gitUntrackedFiles(ctx, repo); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected untracked files context canceled, got %v", err)
 	}
-	//nolint:staticcheck // Deliberate nil context validation coverage.
-	isWorktree, err := isGitWorktree(nil, repo)
-	if err != nil {
-		t.Fatalf("detect non-git worktree with nil context: %v", err)
+	isWorktree, err := isGitWorktree(ctx, repo)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected worktree context canceled, got %v", err)
 	}
 	if isWorktree {
-		t.Fatalf("expected non-git temp dir to not be worktree with nil context")
+		t.Fatal("expected canceled worktree detection to not report a worktree")
 	}
 }
 
@@ -1908,13 +1958,6 @@ func TestLockfileDriftHelpers(t *testing.T) {
 		t.Fatalf("expected unchanged path not to be detected")
 	}
 
-	lines := parseGitOutputLines([]byte("a\nb\n"))
-	if len(lines) != 2 || lines[0] != "a" || lines[1] != "b" {
-		t.Fatalf("unexpected parsed git output lines: %#v", lines)
-	}
-	if got := parseGitOutputLines([]byte("")); len(got) != 0 {
-		t.Fatalf("expected empty git output lines, got %#v", got)
-	}
 	merged := mergeGitPaths([]string{"a", "b"}, []string{"b", "c"})
 	if len(merged) != 3 || merged[0] != "a" || merged[1] != "b" || merged[2] != "c" {
 		t.Fatalf("unexpected merged git paths: %#v", merged)

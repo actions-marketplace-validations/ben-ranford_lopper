@@ -577,15 +577,17 @@ func TestParsePHPImportsBoundsMalformedUseScan(t *testing.T) {
 	for i := 0; i < 2500; i++ {
 		content.WriteString("use Vendor\\Package\\Missing")
 	}
-	content.WriteString("\nuse Vendor\\Package\\Client;\n")
+	content.WriteByte('\n')
+	nextUse := content.Len()
+	content.WriteString("use Vendor\\Package\\Client;\n")
 
-	start := time.Now()
-	parsed := parsePHPImports([]byte(content.String()), "malformed-use.php", resolver)
-	elapsed := time.Since(start)
-
-	if elapsed > time.Second {
-		t.Fatalf("expected malformed use scan to stay bounded, took %s", elapsed)
+	text := content.String()
+	_, resume, valid := scanPHPUseStatementAt(text, len(helpersPHPHeader))
+	if valid || resume != nextUse {
+		t.Fatalf("expected malformed use scan to resume at the next declaration (%d), got offset %d, valid=%t", nextUse, resume, valid)
 	}
+
+	parsed := parsePHPImports([]byte(text), "malformed-use.php", resolver)
 	if parsed.unresolvedCount != 0 {
 		t.Fatalf(helpersUnexpectedUnresolvedFmt, parsed.unresolvedCount)
 	}
@@ -652,13 +654,7 @@ func TestParsePHPImportsTracksClassContextNearLinearly(t *testing.T) {
 		fmt.Fprintf(&content, "use Vendor\\Lib\\Thing%d;\n", i)
 	}
 
-	start := time.Now()
 	parsed := parsePHPImports([]byte(content.String()), "distributed-use.php", resolver)
-	elapsed := time.Since(start)
-
-	if elapsed > 12*time.Second {
-		t.Fatalf("expected bounded context tracking to finish quickly, took %s", elapsed)
-	}
 	if len(parsed.imports) != testMaxPHPUseStatementsPerFile {
 		t.Fatalf("expected %d use imports, got %d", testMaxPHPUseStatementsPerFile, len(parsed.imports))
 	}
@@ -669,11 +665,35 @@ func TestParsePHPImportsTracksClassContextNearLinearly(t *testing.T) {
 	}
 }
 
-func TestParsePHPImportsScansManyBraceContextsNearLinearly(t *testing.T) {
-	resolver := composerResolver{
+func TestParsePHPImportsKeepsTopLevelUseAfterManyBraceContexts(t *testing.T) {
+	resolver := phpBraceContextResolver()
+	parsed := parsePHPImports(phpBraceContextFixture(), "brace-contexts.php", resolver)
+	if len(parsed.imports) != 1 {
+		t.Fatalf("expected one import after brace-heavy prefix, got %#v", parsed.imports)
+	}
+	if parsed.imports[0].Wildcard {
+		t.Fatalf("expected top-level use after brace-heavy prefix to remain an import declaration, got %#v", parsed.imports[0])
+	}
+}
+
+func BenchmarkParseImportsBraceContexts(b *testing.B) {
+	content := phpBraceContextFixture()
+	resolver := phpBraceContextResolver()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = parsePHPImports(content, "brace-contexts.php", resolver)
+	}
+}
+
+func phpBraceContextResolver() composerResolver {
+	return composerResolver{
 		namespaceToDep: map[string]string{"Vendor\\Lib": helpersVendorLibDependency},
 		declared:       map[string]struct{}{helpersVendorLibDependency: {}},
 	}
+}
+
+func phpBraceContextFixture() []byte {
 	var content strings.Builder
 	content.WriteString(helpersPHPHeader)
 	padding := strings.Repeat(" ", maxPHPNamespaceAncestorBytes)
@@ -683,20 +703,7 @@ func TestParsePHPImportsScansManyBraceContextsNearLinearly(t *testing.T) {
 		content.WriteString("{ }\n")
 	}
 	content.WriteString("use Vendor\\Lib\\Thing;\n")
-
-	start := time.Now()
-	parsed := parsePHPImports([]byte(content.String()), "brace-contexts.php", resolver)
-	elapsed := time.Since(start)
-
-	if elapsed > 5*time.Second {
-		t.Fatalf("expected many brace contexts to scan quickly, took %s", elapsed)
-	}
-	if len(parsed.imports) != 1 {
-		t.Fatalf("expected one import after brace-heavy prefix, got %#v", parsed.imports)
-	}
-	if parsed.imports[0].Wildcard {
-		t.Fatalf("expected top-level use after brace-heavy prefix to remain an import declaration, got %#v", parsed.imports[0])
-	}
+	return []byte(content.String())
 }
 
 func TestFindNamespaceDeclarationsScansSameLineCandidatesNearLinearly(t *testing.T) {
@@ -963,15 +970,14 @@ func TestScanRepoMarksUsageIncompleteWhenNamespaceResolutionByteLimitHit(t *test
 func TestBuildDependencyReportSuppressesRemovalAdviceWhenUsageIncomplete(t *testing.T) {
 	scan := scanResult{
 		DeclaredDependencies: map[string]struct{}{helpersVendorLibDependency: {}},
-		Files: []fileScan{{
-			Path: "src/small.php",
+		Files: []fileScan{{ScannedFile: shared.ScannedFile{Path: "src/small.php",
 			Imports: []importBinding{{
 				Dependency: helpersVendorLibDependency,
 				Module:     "Vendor\\Lib\\Thing",
 				Name:       "Thing",
 				Local:      "Thing",
 			}},
-			Usage: map[string]int{"Thing": 0},
+			Usage: map[string]int{"Thing": 0}},
 		}},
 	}
 
@@ -1007,7 +1013,7 @@ func scanVendorLibRepo(t *testing.T, repo string, namespaceToDep map[string]stri
 	return scan
 }
 
-func assertIncompleteScanWarning(t *testing.T, scan scanResult, reason string, warning string) {
+func assertIncompleteScanWarning(t *testing.T, scan scanResult, reason, warning string) {
 	t.Helper()
 	if !usageIncompleteForTest(t, scan) {
 		t.Fatalf("expected %s to mark scan usage incomplete", reason)
@@ -1071,9 +1077,7 @@ func TestDetectWithConfidenceEmptyRepoPathAndFileError(t *testing.T) {
 func TestDependenciesInFileAndAllDependencies(t *testing.T) {
 	scan := scanResult{
 		DeclaredDependencies: map[string]struct{}{helpersVendorLibDependency: {}},
-		Files: []fileScan{{
-			Imports: []importBinding{{Dependency: "vendor/tool"}},
-		}},
+		Files:                []fileScan{{ScannedFile: shared.ScannedFile{Imports: []importBinding{{Dependency: "vendor/tool"}}}}},
 	}
 	deps := allDependencies(scan)
 	if !slices.Equal(deps, []string{helpersVendorLibDependency, "vendor/tool"}) {
@@ -2456,8 +2460,8 @@ func TestAdditionalBranchCoverageNormalizeAndTopNBranches(t *testing.T) {
 	scan := scanResult{
 		DeclaredDependencies: map[string]struct{}{"a/pkg": {}, "b/pkg": {}},
 		Files: []fileScan{
-			{Imports: []importBinding{{Dependency: "a/pkg", Name: "A", Local: "A", Module: "A"}}},
-			{Imports: []importBinding{{Dependency: "b/pkg", Name: "B", Local: "B", Module: "B"}}},
+			{ScannedFile: shared.ScannedFile{Imports: []importBinding{{Dependency: "a/pkg", Name: "A", Local: "A", Module: "A"}}}},
+			{ScannedFile: shared.ScannedFile{Imports: []importBinding{{Dependency: "b/pkg", Name: "B", Local: "B", Module: "B"}}}},
 		},
 	}
 	top, _ := buildTopPHPDependencies(1, scan, 40, report.DefaultRemovalCandidateWeights())
@@ -2748,7 +2752,7 @@ func TestLoadComposerLockMappingsSkipsInvalidEntries(t *testing.T) {
 	}
 }
 
-func hasNamespaceDependencyMapping(namespaceToDep map[string]string, namespaceFragment string, dependency string) bool {
+func hasNamespaceDependencyMapping(namespaceToDep map[string]string, namespaceFragment, dependency string) bool {
 	for namespace, current := range namespaceToDep {
 		if strings.Contains(namespace, namespaceFragment) && current == dependency {
 			return true
@@ -2803,4 +2807,141 @@ func setUsageIncompleteForTest(t *testing.T, value any) {
 
 func isPureOversizedFileErrorForTest(err error) bool {
 	return shared.IsPureSentinelError(err, safeio.ErrFileTooLarge)
+}
+
+func TestPHPSharedReportBuilderParity(t *testing.T) {
+	first := report.Location{File: "first.php", Line: 2, Column: 1}
+	second := report.Location{File: "second.php", Line: 3, Column: 1}
+	idle := report.ImportUse{Name: "Idle", Module: `Vendor\Lib\Idle`, Locations: []report.Location{first}}
+	grouped := report.RiskCue{Code: "grouped-use-import", Severity: "medium", Message: "found 2 grouped PHP use import(s) for this dependency"}
+	dynamic := report.RiskCue{Code: "dynamic-loading", Severity: "high", Message: "found 3 file(s) with dynamic/reflection usage that may hide dependency references"}
+	explicitAdvice := report.Recommendation{Code: "prefer-explicit-imports", Priority: "medium",
+		Message:   "Grouped use imports were detected; prefer explicit imports for clearer attribution.",
+		Rationale: "Explicit imports improve readability and reduce ambiguity in static analysis."}
+	dynamicAdvice := report.Recommendation{Code: "review-dynamic-loading", Priority: "high",
+		Message:   "Dynamic loading/reflection patterns were detected; manually review runtime dependency usage.",
+		Rationale: "Static analysis can under-report usage when class names are resolved dynamically."}
+	unused := scanResult{Files: []fileScan{{ScannedFile: shared.ScannedFile{Imports: []importBinding{
+		{Dependency: "vendor/lib", Module: idle.Module, Name: idle.Name, Local: "i", Location: first},
+	}}}}}
+	incomplete := unused
+	incomplete.UsageIncomplete = true
+	incomplete.GroupedImportsByDependency = map[string]int{"vendor/lib": 2, "other": 99}
+	incomplete.DynamicUsageByDependency = map[string]int{"vendor/lib": 3, "other": 99}
+	completeCues := incomplete
+	completeCues.UsageIncomplete = false
+	for _, tc := range []struct {
+		name      string
+		scan      scanResult
+		threshold int
+		want      report.DependencyReport
+		warnings  []string
+	}{
+		{
+			name: "nil files",
+			want: report.DependencyReport{Name: "vendor/lib", Language: "php", TopUsedSymbols: []report.SymbolUsage{},
+				UsedImports: []report.ImportUse{}, UnusedImports: []report.ImportUse{}, Recommendations: []report.Recommendation{}},
+			warnings: []string{`no imports found for dependency "vendor/lib"`},
+		},
+		{
+			name: "empty files", scan: scanResult{Files: []fileScan{}},
+			want: report.DependencyReport{Name: "vendor/lib", Language: "php", TopUsedSymbols: []report.SymbolUsage{},
+				UsedImports: []report.ImportUse{}, UnusedImports: []report.ImportUse{}, Recommendations: []report.Recommendation{}},
+			warnings: []string{`no imports found for dependency "vendor/lib"`},
+		},
+		{
+			name: "mixed usage with threshold boundary", threshold: 50,
+			scan: scanResult{Files: []fileScan{
+				{ScannedFile: shared.ScannedFile{Imports: []importBinding{
+					{Dependency: "VENDOR/LIB", Module: `Vendor\Lib\Alpha`, Name: "Alpha", Local: "a", Location: first},
+					{Dependency: "vendor/lib", Module: idle.Module, Name: idle.Name, Local: "i", Location: first},
+					{Dependency: "other", Name: "Ignored", Local: "o"},
+				}, Usage: map[string]int{"a": 2, "o": 99}}},
+				{ScannedFile: shared.ScannedFile{Imports: []importBinding{
+					{Dependency: "vendor/lib", Module: `Vendor\Lib\Alpha`, Name: "Alpha", Local: "alias", Location: second},
+				}, Usage: map[string]int{"alias": 3}}},
+			}},
+			want: report.DependencyReport{Name: "vendor/lib", Language: "php", UsedExportsCount: 1, TotalExportsCount: 2, UsedPercent: 50,
+				TopUsedSymbols: []report.SymbolUsage{{Name: "Alpha", Count: 5}},
+				UsedImports:    []report.ImportUse{{Name: "Alpha", Module: `Vendor\Lib\Alpha`, Locations: []report.Location{first, second}}},
+				UnusedImports:  []report.ImportUse{idle}, Recommendations: []report.Recommendation{}},
+			warnings: []string{},
+		},
+		{
+			name: "unused removal and low usage advice", scan: unused, threshold: 40,
+			want: report.DependencyReport{Name: "vendor/lib", Language: "php", TotalExportsCount: 1,
+				TopUsedSymbols: []report.SymbolUsage{}, UsedImports: []report.ImportUse{}, UnusedImports: []report.ImportUse{idle},
+				Recommendations: []report.Recommendation{
+					{Code: "remove-unused-dependency", Priority: "high", Message: `No used imports were detected for "vendor/lib"; consider removing it.`,
+						Rationale: "Unused dependencies increase risk and maintenance surface."},
+					{Code: "low-usage-dependency", Priority: "medium", Message: `Dependency "vendor/lib" has low observed usage (0.0%).`,
+						Rationale: "Low-usage dependencies are candidates for removal or replacement."},
+				}},
+			warnings: []string{},
+		},
+		{
+			name: "complete grouped and dynamic advice", scan: completeCues, threshold: 40,
+			want: report.DependencyReport{Name: "vendor/lib", Language: "php", TotalExportsCount: 1,
+				TopUsedSymbols: []report.SymbolUsage{}, UsedImports: []report.ImportUse{}, UnusedImports: []report.ImportUse{idle},
+				RiskCues: []report.RiskCue{grouped, dynamic}, Recommendations: []report.Recommendation{
+					{Code: "remove-unused-dependency", Priority: "high", Message: `No used imports were detected for "vendor/lib"; consider removing it.`,
+						Rationale: "Unused dependencies increase risk and maintenance surface."},
+					explicitAdvice, dynamicAdvice,
+					{Code: "low-usage-dependency", Priority: "medium", Message: `Dependency "vendor/lib" has low observed usage (0.0%).`,
+						Rationale: "Low-usage dependencies are candidates for removal or replacement."},
+				}},
+			warnings: []string{},
+		},
+		{
+			name: "incomplete suppression retains grouped and dynamic advice", scan: incomplete, threshold: 40,
+			want: report.DependencyReport{Name: "vendor/lib", Language: "php", TotalExportsCount: 1, UsageIncomplete: true,
+				TopUsedSymbols: []report.SymbolUsage{}, UsedImports: []report.ImportUse{}, SuppressedUnusedImports: []report.ImportUse{idle},
+				RiskCues: []report.RiskCue{grouped, dynamic}, Recommendations: []report.Recommendation{explicitAdvice, dynamicAdvice}},
+			warnings: []string{},
+		},
+		{
+			name: "incomplete empty suppression", scan: scanResult{UsageIncomplete: true}, threshold: 40,
+			want: report.DependencyReport{Name: "vendor/lib", Language: "php", UsageIncomplete: true,
+				TopUsedSymbols: []report.SymbolUsage{}, UsedImports: []report.ImportUse{}, SuppressedUnusedImports: []report.ImportUse{},
+				Recommendations: []report.Recommendation{}},
+			warnings: []string{`no imports found for dependency "vendor/lib"`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, warnings := buildDependencyReport("vendor/lib", tc.scan, tc.threshold)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("report mismatch:\ngot  %#v\nwant %#v", got, tc.want)
+			}
+			if !reflect.DeepEqual(warnings, tc.warnings) {
+				t.Fatalf("warnings mismatch: got %#v want %#v", warnings, tc.warnings)
+			}
+		})
+	}
+}
+
+func TestPHPReportRankingPreservesConfidenceInputs(t *testing.T) {
+	scan := scanResult{Files: []fileScan{{ScannedFile: shared.ScannedFile{Imports: []importBinding{
+		{Dependency: "explicit", Module: `Vendor\Explicit\Idle`, Name: "Idle", Local: "idle"},
+		{Dependency: "dynamic", Module: `Vendor\Dynamic\Idle`, Name: "Idle", Local: "idle"},
+	}}}}, DynamicUsageByDependency: map[string]int{"dynamic": 1}}
+	dependencies, warnings := buildTopPHPDependencies(2, scan, 40, report.DefaultRemovalCandidateWeights())
+	if !reflect.DeepEqual(warnings, []string{}) || len(dependencies) != 2 {
+		t.Fatalf("unexpected ranked result: %#v, warnings %#v", dependencies, warnings)
+	}
+	if dependencies[0].Name != "explicit" || dependencies[1].Name != "dynamic" {
+		t.Fatalf("unexpected ranking: %#v", dependencies)
+	}
+	for _, dependency := range dependencies {
+		candidate := dependency.RemovalCandidate
+		if candidate == nil {
+			t.Fatalf("expected ranked dependency %q to have a removal candidate", dependency.Name)
+		}
+		if candidate.Confidence <= 0 || candidate.Confidence > 100 {
+			t.Fatalf("expected ranked dependency %q confidence in (0, 100], got %g", dependency.Name, candidate.Confidence)
+		}
+	}
+	high, low := dependencies[0].RemovalCandidate, dependencies[1].RemovalCandidate
+	if high.Confidence <= low.Confidence {
+		t.Fatalf("expected static imports to retain higher confidence than dynamic usage: high %#v low %#v", high, low)
+	}
 }

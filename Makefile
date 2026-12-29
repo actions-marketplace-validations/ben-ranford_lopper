@@ -1,4 +1,4 @@
-.PHONY: format fmt format-check gostyle lint actionlint shellcheck mod-check feature-flag feature-flag-graduate feature-flag-check dup-check suppression-check github-actions-pinning github-actions-runners automation-examples release-automation-check managed-output-check automation-integrity security vuln-check test test-lockfiledrift-head vscode-release-notes-check cyclonedx-schema-check test-leaks test-leaks-lockfiledrift-head test-race test-race-lockfiledrift-head bench-mem bench-delta bench-gate cov cov-lockfiledrift-head benchdelta-cov build manpage ci smoke demos demos-check mem-profiles release clean toolchain-check toolchain-install toolchain-install-macos toolchain-install-linux print-gosec-version tools-install setup hooks-install hooks-uninstall sync-version vscode-extension-install vscode-extension-compile vscode-extension-test vscode-extension-package
+.PHONY: format fmt format-check gostyle lint reuse-check actionlint shellcheck mod-check feature-flag feature-flag-graduate feature-flag-check dup-check suppression-check safeio-read-check github-actions-pinning github-actions-runners automation-examples release-automation-check managed-output-check automation-integrity security vuln-check test test-lockfiledrift-head vscode-release-notes-check cyclonedx-schema-check test-leaks test-leaks-lockfiledrift-head test-race test-race-lockfiledrift-head stave-ui-check bench-mem bench-delta bench-gate cov cov-produce cov-check cov-lockfiledrift-head benchdelta-cov build manpage ci ci-tests ci-checks smoke demos demos-check mem-profiles release clean toolchain-check toolchain-install toolchain-install-macos toolchain-install-linux print-gosec-version tools-install setup hooks-install hooks-uninstall sync-version vscode-extension-install vscode-extension-compile vscode-extension-test vscode-extension-package
 
 BINARY_NAME ?= lopper
 CMD_PATH ?= ./cmd/lopper
@@ -21,19 +21,22 @@ LOCKFILEDRIFT_HEAD_TAG ?= lockfiledrift_head
 LOCKFILEDRIFT_HEAD_PACKAGE ?= ./internal/app
 GO ?= go
 GO_BIN ?=
-GO_TOOLCHAIN ?= go1.27.1
+GO_TOOLCHAIN ?= go1.27.5
 GO_CMD := GOTOOLCHAIN=$(GO_TOOLCHAIN) $(GO)
 MANPAGE_OUT ?= docs/man/lopper.1
-GOLANGCI_LINT_VERSION ?= v2.13.1
-GOSTYLE_VERSION ?= v0.26.1-0.20260607232238-6ca19a9c9020
-GOSEC_VERSION ?= v2.28.0
-GOSEC_EXCLUDE_RULES ?= internal/gitexec/gitexec\\.go:G204;tools/regressionproof/main\\.go:G204
+MANPAGE_DATE ?= 1970-01-01
+GOLANGCI_LINT_VERSION ?= v2.14.0
+GOSTYLE_VERSION ?= v0.26.2
+GOSEC_VERSION ?= v2.29.1-0.20260914113419-9e8e5d91f2f3
+GOSEC_EXCLUDE_RULES ?=
 ACTIONLINT_VERSION ?= v1.7.12
 GOVULNCHECK_VERSION ?= v1.7.1-0.20260819171436-ff4f1c5e865b
 DUPL_VERSION ?= f008fcf5e62793d38bda510ee37aab8b0c68e76c
+DUPLICATION_PYTHON ?= python3
 DUPLICATION_MAX ?= 3
 DUPLICATION_TOKEN_THRESHOLD ?= 55
-DUPLICATION_BASE ?= origin/main
+DUPLICATION_BASE ?=
+DUPLICATION_BASELINE ?= .github/duplication-baseline.json
 SUPPRESSION_BASE ?= origin/main
 BENCH_COUNT ?= 3
 BENCH_TIME ?= 200ms
@@ -62,6 +65,19 @@ RELEASE_GO_LDFLAGS ?= -s -w $(RELEASE_VERSION_LDFLAGS)
 TEST_VERSION_LDFLAGS = -X $(VERSION_PKG).buildChannel=$(BUILD_CHANNEL)
 GO_TEST_LDFLAGS ?= $(TEST_VERSION_LDFLAGS)
 GO_TEST_LDFLAGS_ARGS = $(if $(strip $(GO_TEST_LDFLAGS)),-ldflags "$(GO_TEST_LDFLAGS)")
+override GO_TEST = $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS)
+# The local act image installs tools as root. Its test executables still need
+# normal file mode checks, including for directories and files with mode 000.
+ifeq ($(ACT),true)
+ifeq ($(shell uname -s):$(shell id -u),Linux:0)
+override GO_TEST += -exec '/usr/bin/setpriv --bounding-set=-dac_override,-dac_read_search --'
+endif
+endif
+
+# Keep the parallel CI partitions fixed so environment or command-line overrides
+# cannot omit a required gate. runtime-pycache-check runs after each partition.
+override CI_TEST_TARGETS := stave-ui-check test test-leaks test-tui
+override CI_CHECK_TARGETS := fuzz-corpus-check benchdelta-cov automation-integrity format-check mod-check feature-flag-check lint actionlint shellcheck dup-check suppression-check safeio-read-check security vuln-check test-race bench-gate build cov runtime-pycache-check
 
 format:
 	gofmt -w .
@@ -77,11 +93,14 @@ format-check:
 	fi
 
 gostyle:
-	GOFLAGS=-buildvcs=false $(GO_CMD) run github.com/k1LoW/gostyle@$(GOSTYLE_VERSION) run -c .gostyle.yml ./...
+	GOFLAGS=-buildvcs=false python3 scripts/check_gostyle_regression.py --go "$(GO)" --toolchain "$(GO_TOOLCHAIN)" --version "$(GOSTYLE_VERSION)" --config .gostyle.yml --root .
 
 lint:
-	$(GO_CMD) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run ./...
+	$(GO_CMD) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION) run --allow-serial-runners ./...
 	$(MAKE) gostyle
+
+reuse-check: dup-check
+	$(GO_CMD) run ./tools/reusecheck -root .
 
 actionlint:
 	$(GO_CMD) run github.com/rhysd/actionlint/cmd/actionlint@$(ACTIONLINT_VERSION)
@@ -92,7 +111,7 @@ shellcheck:
 		echo "No shell scripts found for shellcheck."; \
 		exit 0; \
 	fi; \
-	find scripts .githooks -type f \( -name '*.sh' -o -path '.githooks/*' \) -print0 | xargs -0 shellcheck
+	find scripts .githooks -type f \( -name '*.sh' -o -path '.githooks/*' \) -print0 | xargs -0 shellcheck --source-path=SCRIPTDIR
 
 mod-check:
 	$(GO_CMD) mod tidy -diff
@@ -107,51 +126,15 @@ feature-flag-graduate:
 feature-flag-check:
 	$(GO_CMD) run ./tools/featureflag validate
 
+# A captured CI launcher must not delegate to a toolchain wrapper from PATH.
 dup-check:
-	@requested_base_ref="$(DUPLICATION_BASE)"; \
-	base_ref="$$requested_base_ref"; \
-	used_fallback=0; \
-	if ! git rev-parse --verify -q "$$base_ref^{commit}" >/dev/null; then \
-		echo "Warning: duplication base ref '$$base_ref' not found; falling back to 'HEAD~1'. This may miss duplication introduced earlier in this branch."; \
-		base_ref="HEAD~1"; \
-		used_fallback=1; \
-	fi; \
-	if ! git rev-parse --verify -q "$$base_ref^{commit}" >/dev/null; then \
-		echo "No valid duplication base ref found; skipping new-code duplication check."; \
-		exit 0; \
-	fi; \
-	if ! base_commit=$$(git merge-base "$$base_ref" HEAD 2>/dev/null); then \
-		echo "Base ref '$$base_ref' is not related to HEAD; skipping new-code duplication check."; \
-		exit 0; \
-	fi; \
-	added_file=$$(mktemp); \
-	dup_file=$$(mktemp); \
-	trap 'rm -f "$$added_file" "$$dup_file"' EXIT INT TERM; \
-	git diff --unified=0 --no-color "$$base_commit"..HEAD -- '*.go' ':(exclude)**/goleak_test.go' | \
-	awk '/^\+\+\+ b\// { file = substr($$0, 7); next } $$1 == "@@" { line = $$3; sub(/^\+/, "", line); split(line, parts, ","); start = parts[1] + 0; count = (parts[2] == "" ? 1 : parts[2] + 0); for (i = 0; i < count; i++) if (file != "") print file ":" (start + i) }' | sort -u > "$$added_file"; \
-	added=$$(wc -l < "$$added_file" | tr -d ' '); \
-	if [ "$$added" -eq 0 ]; then \
-		if [ "$$used_fallback" -eq 1 ]; then \
-			echo "New-code duplication: 0.00% (no changed Go lines vs fallback base $$base_ref; requested $$requested_base_ref)"; \
-		else \
-			echo "New-code duplication: 0.00% (no changed Go lines vs $$base_ref)"; \
-		fi; \
-		exit 0; \
-	fi; \
-	$(GO_CMD) run github.com/mibk/dupl@$(DUPL_VERSION) -t $(DUPLICATION_TOKEN_THRESHOLD) -plumbing . | \
-	awk -F: '{ n = split($$2, r, "-"); if (n != 2 || r[1] == "" || r[2] == "") next; if (r[1] !~ /^[0-9]+$$/ || r[2] !~ /^[0-9]+$$/) next; start = r[1] + 0; end = r[2] + 0; if (start > end) next; for (i = start; i <= end; i++) print $$1 ":" i }' | sort -u > "$$dup_file"; \
-	dup_added=$$(comm -12 "$$added_file" "$$dup_file" | wc -l | tr -d ' '); \
-	pct=$$(awk -v d="$$dup_added" -v t="$$added" 'BEGIN { d += 0; t += 0; printf "%.2f", (d / t) * 100 }'); \
-	if [ "$$used_fallback" -eq 1 ]; then \
-		base_msg="fallback $$base_ref (requested $$requested_base_ref)"; \
-	else \
-		base_msg="$$base_ref"; \
-	fi; \
-	echo "New-code duplication: $$pct% (duplicated added lines: $$dup_added / $$added, max: $(DUPLICATION_MAX)%, threshold: $(DUPLICATION_TOKEN_THRESHOLD) tokens, base: $$base_msg)"; \
-	awk -v p="$$pct" 'BEGIN { exit !(p <= $(DUPLICATION_MAX)) }' || (echo "Duplication gate failed: $$pct% > $(DUPLICATION_MAX)%"; exit 1)
+	GOTOOLCHAIN=$(if $(LOPPER_DUPLICATION_GO),local,$(GO_TOOLCHAIN)) "$(DUPLICATION_PYTHON)" -E -S -B scripts/check_duplication.py --base "$(DUPLICATION_BASE)" --go "$(GO)" --version "$(DUPL_VERSION)" --threshold "$(DUPLICATION_TOKEN_THRESHOLD)" --max "$(DUPLICATION_MAX)" --baseline "$(DUPLICATION_BASELINE)"
 
 suppression-check:
 	SUPPRESSION_BASE="$(SUPPRESSION_BASE)" ./scripts/check-inline-suppressions.sh
+
+safeio-read-check:
+	$(GO_CMD) run ./tools/safeioreadcheck -root . -allowlist .github/safeio-zero-limit-allowlist.txt
 
 github-actions-pinning:
 	@./scripts/check-github-actions-pinning.sh
@@ -179,20 +162,20 @@ vuln-check:
 
 test:
 	@pkgs=$$(GOFLAGS=-buildvcs=false $(GO_CMD) list ./... | grep -Ev '/internal/app$$'); \
-		$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) $$pkgs
+		$(GO_TEST) $$pkgs
 	@$(MAKE) test-lockfiledrift-head
-	@python3 -m unittest scripts/vscode_release_notes_test.py
+	@python3 -m unittest scripts/vscode_release_notes_test.py scripts/release_build_notes_test.py scripts/benchmark_transition_test.py
 	@$(MAKE) vscode-release-notes-check
 
 vscode-release-notes-check:
 	@python3 scripts/vscode_release_notes.py --check
 
 test-lockfiledrift-head:
-	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)
+	$(GO_TEST) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)
 
 .PHONY: fuzz-corpus-check
 fuzz-corpus-check:
-	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) ./scripts -run '^(TestParserFuzzCorpusContract|TestParserFuzzWorkflowContract)$$'
+	$(GO_TEST) ./scripts -run '^(TestParserFuzzCorpusContract|TestParserFuzzWorkflowContract)$$'
 
 ci: fuzz-corpus-check
 
@@ -205,29 +188,54 @@ runtime-pycache-check:
 	fi
 
 cyclonedx-schema-check:
-	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) ./internal/report -run '^TestCycloneDXSchema'
+	$(GO_TEST) ./internal/report/render -run '^TestCycloneDXSchema'
 
 test-leaks:
 	@pkgs=$$(GOFLAGS=-buildvcs=false $(GO_CMD) list ./... | grep -Ev '/internal/app$$'); \
-		GOLEAK=1 $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) $$pkgs
+		GOLEAK=1 $(GO_TEST) $$pkgs
 	@$(MAKE) test-leaks-lockfiledrift-head
 
 test-leaks-lockfiledrift-head:
-	GOLEAK=1 $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)
+	GOLEAK=1 $(GO_TEST) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)
 
 test-race:
 	@pkgs=$$(GOFLAGS=-buildvcs=false $(GO_CMD) list ./... | grep -Ev '/internal/app$$'); \
-		$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -race $$pkgs
+		$(GO_TEST) -race -timeout=15m $$pkgs
 	@$(MAKE) test-race-lockfiledrift-head
 
 test-race-lockfiledrift-head:
-	$(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -race -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)
+	$(GO_TEST) -race -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE)
+
+# Focused tests for the opt-in Stave UI:
+# the regular test/race/leak/coverage targets remain the repository-wide gates.
+stave-ui-check:
+	$(GO_TEST) ./internal/ui -run '^(TestStave|TestCompareParity|TestLopperStave|TestNewStaveRenderer)'
+	$(GO_TEST) -count=100 -timeout=5m ./internal/ui -run '^TestStaveTerminalParentCancellationPublishesIndeterminateOutcome$$'
+	$(GO_TEST) -race -count=100 -timeout=5m ./internal/ui -run '^TestStaveTerminalParentCancellationPublishesIndeterminateOutcome$$'
+	@results=$$(mktemp); \
+	trap 'rm -f "$$results"' EXIT INT TERM; \
+	if ! GOLEAK=1 $(GO_TEST) -json -count=20 -failfast -timeout=5m ./internal/ui -run '^TestStavePreviewParentCancellationRestoresTerminalAndReturnsCause$$' > "$$results"; then \
+		cat "$$results"; exit 1; \
+	fi; \
+	python3 scripts/check-stave-test-results.py --parent-cancellation-timing < "$$results"
+	@results=$$(mktemp); \
+	trap 'rm -f "$$results"' EXIT INT TERM; \
+	if ! GOLEAK=1 $(GO_TEST) -json -race -count=20 -failfast -timeout=5m ./internal/ui -run '^(TestStaveRestorationWaitsForReaderAcrossShutdown|TestStaveRestorationSignalProcess|TestStaveRestorationBeforeInputStart)$$' > "$$results"; then \
+		cat "$$results"; exit 1; \
+	fi; \
+	python3 scripts/check-stave-test-results.py --restoration-timing < "$$results"
+	@results=$$(mktemp); \
+	trap 'rm -f "$$results"' EXIT INT TERM; \
+	if ! $(GO_TEST) -json -count=1 ./cmd/lopper -run '^(TestStaveTUI.*|TestTUIWithoutStaveFlagUsesLegacyLinePath)$$' > "$$results"; then \
+		cat "$$results"; exit 1; \
+	fi; \
+	python3 scripts/check-stave-test-results.py < "$$results"
 
 bench-mem:
 	@mkdir -p $$(dirname "$(BENCH_OUTPUT)"); \
 	bench_output_tmp=$$(mktemp); \
 	trap 'rm -f "$$bench_output_tmp"' EXIT INT TERM; \
-	if ! GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -run '^$$' -bench . -benchmem -count=$(BENCH_COUNT) -benchtime=$(BENCH_TIME) $(MEMORY_BENCH_PACKAGES) > "$$bench_output_tmp" 2>&1; then \
+	if ! GOFLAGS=-buildvcs=false $(GO_TEST) -run '^$$' -bench . -benchmem -count=$(BENCH_COUNT) -benchtime=$(BENCH_TIME) $(MEMORY_BENCH_PACKAGES) > "$$bench_output_tmp" 2>&1; then \
 		cat "$$bench_output_tmp"; \
 		exit 1; \
 	fi; \
@@ -248,7 +256,7 @@ bench-gate:
 .PHONY: benchdelta-cov
 benchdelta-cov:
 	@mkdir -p .artifacts
-	@GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) ./tools/benchdelta -covermode=atomic -coverprofile=".artifacts/benchdelta-coverage.out"
+	@GOFLAGS=-buildvcs=false $(GO_TEST) ./tools/benchdelta -covermode=atomic -coverprofile=".artifacts/benchdelta-coverage.out"
 	@GOFLAGS=-buildvcs=false $(GO_CMD) run ./tools/coveragegate \
 		-coverprofile=".artifacts/benchdelta-coverage.out" \
 		-min=97.0 \
@@ -259,16 +267,21 @@ benchdelta-cov:
 
 ci: benchdelta-cov
 
-cov:
+cov: cov-produce
+	@$(MAKE) cov-check
+
+cov-produce:
 	@mkdir -p $$(dirname "$(COVERAGE_DEFAULT_FILE)")
 	@pkgs=$$(GOFLAGS=-buildvcs=false $(GO_CMD) list ./... | grep -Ev '/internal/app$$|/internal/testutil$$|/internal/testsupport$$|/tools/benchdelta$$'); \
-		GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) $$pkgs -covermode=atomic -coverprofile="$(COVERAGE_DEFAULT_FILE)"
+		GOFLAGS=-buildvcs=false $(GO_TEST) $$pkgs -covermode=atomic -coverprofile="$(COVERAGE_DEFAULT_FILE)"
 	@$(MAKE) cov-lockfiledrift-head
 	@mkdir -p $$(dirname "$(COVERAGE_FILE)")
 	@{ \
 		awk 'NR==1 || FNR>1 { print }' "$(COVERAGE_DEFAULT_FILE)"; \
 		awk 'FNR>1 { print }' "$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)"; \
 	} > "$(COVERAGE_FILE)"
+
+cov-check:
 	@mkdir -p .artifacts
 	@GOFLAGS=-buildvcs=false $(GO_CMD) run ./tools/coveragegate \
 		-coverprofile="$(COVERAGE_FILE)" \
@@ -280,18 +293,22 @@ cov:
 
 cov-lockfiledrift-head:
 	@mkdir -p $$(dirname "$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)")
-	GOFLAGS=-buildvcs=false $(GO_CMD) test $(GO_TEST_LDFLAGS_ARGS) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE) -covermode=atomic -coverprofile="$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)"
+	GOFLAGS=-buildvcs=false $(GO_TEST) -tags "$(LOCKFILEDRIFT_HEAD_TAG)" $(LOCKFILEDRIFT_HEAD_PACKAGE) -covermode=atomic -coverprofile="$(COVERAGE_LOCKFILEDRIFT_HEAD_FILE)"
 
 build:
 	mkdir -p $(BIN_DIR)
 	GOFLAGS=-buildvcs=false $(GO_CMD) build -ldflags "$(BUILD_GO_LDFLAGS)" -o $(BIN_DIR)/$(BINARY_NAME) $(CMD_PATH)
 
 manpage:
-	./scripts/generate-manpage.sh $(MANPAGE_OUT)
+	MANPAGE_DATE="$(MANPAGE_DATE)" ./scripts/generate-manpage.sh $(MANPAGE_OUT)
 
-ci: automation-integrity format-check mod-check feature-flag-check lint actionlint shellcheck dup-check suppression-check security vuln-check test test-leaks test-race bench-gate build cov runtime-pycache-check
+ci: automation-integrity format-check mod-check feature-flag-check lint actionlint shellcheck dup-check suppression-check safeio-read-check security vuln-check stave-ui-check test test-leaks test-tui test-race bench-gate build cov runtime-pycache-check
 
-smoke: mod-check test-race build
+ci-tests: $(CI_TEST_TARGETS) runtime-pycache-check
+
+ci-checks: $(CI_CHECK_TARGETS)
+
+smoke: mod-check stave-ui-check test-race build
 
 demos:
 	./scripts/demos/render.sh
@@ -331,9 +348,9 @@ toolchain-check:
 	@command -v shellcheck >/dev/null 2>&1 || (echo "shellcheck not found in PATH (required for shell script CI checks)"; exit 1)
 	@command -v ruby >/dev/null 2>&1 || (echo "ruby not found in PATH (required for automation integrity YAML/JSON checks)"; exit 1)
 	@command -v node >/dev/null 2>&1 || (echo "node not found in PATH (required for automation integrity JavaScript syntax checks)"; exit 1)
-	@node_major="$$(node -e 'console.log(process.versions.node.split(".")[0])' 2>/dev/null || echo 0)"; \
-	if [ "$$node_major" -lt 20 ]; then \
-		echo "Node.js 20.x or newer is required (found major version $$node_major)."; \
+	@node_version="$$(node -e 'console.log(process.versions.node)' 2>/dev/null || echo 0.0.0)"; \
+	if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit((major === 22 && minor >= 12) || major > 22 ? 0 : 1)' 2>/dev/null; then \
+		echo "Node.js >=22.12.0 is required (found $$node_version)."; \
 		echo "Install/update Node from https://nodejs.org/ or use NodeSource (see .github/workflows/ci.yml)."; \
 		exit 1; \
 	fi
@@ -352,18 +369,33 @@ toolchain-install-macos:
 	brew install go zig shellcheck ruby node python
 
 toolchain-install-linux:
-	@if command -v apt-get >/dev/null 2>&1; then \
+	@set -e; \
+	if command -v apt-get >/dev/null 2>&1; then \
 		if [ "$$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi; \
 		$$SUDO apt-get update; \
-		$$SUDO apt-get install -y golang-go zig shellcheck ruby nodejs python3; \
+		$$SUDO apt-get install -y golang-go zig shellcheck ruby python3 ca-certificates curl gnupg; \
+		$$SUDO install -d -m 0755 /usr/share/keyrings; \
+		$$SUDO curl -fsSL --proto '=https' --tlsv1.2 https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key -o /usr/share/keyrings/nodesource-repo.gpg.key; \
+		$$SUDO gpg --dearmor --yes --output /usr/share/keyrings/nodesource.gpg /usr/share/keyrings/nodesource-repo.gpg.key; \
+		$$SUDO rm -f /usr/share/keyrings/nodesource-repo.gpg.key; \
+		$$SUDO chmod 0644 /usr/share/keyrings/nodesource.gpg; \
+		printf '%s\n' 'deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main' | $$SUDO tee /etc/apt/sources.list.d/nodesource.list >/dev/null; \
+		$$SUDO apt-get update; \
+		$$SUDO apt-get install -y nodejs; \
 	elif command -v dnf >/dev/null 2>&1; then \
 		if [ "$$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi; \
-		$$SUDO dnf install -y golang zig ShellCheck ruby nodejs python3; \
+		$$SUDO dnf install -y golang zig ShellCheck ruby python3; \
+		printf '%s\n' '[nodesource-nodejs]' 'name=Node.js 24.x Packages for Linux RPM based distros - $$basearch' 'baseurl=https://rpm.nodesource.com/pub_24.x/nodistro/nodejs/$$basearch' 'priority=9' 'enabled=1' 'gpgcheck=1' 'gpgkey=https://rpm.nodesource.com/gpgkey/ns-operations-public.key' 'module_hotfixes=1' | $$SUDO tee /etc/yum.repos.d/nodesource-nodejs.repo >/dev/null; \
+		$$SUDO dnf install -y nodejs; \
 	elif command -v pacman >/dev/null 2>&1; then \
 		if [ "$$(id -u)" -eq 0 ]; then SUDO=""; else SUDO="sudo"; fi; \
 		$$SUDO pacman -Syu --noconfirm --needed go zig shellcheck ruby nodejs python; \
 	else \
 		echo "No supported package manager found (need apt-get, dnf, or pacman)"; \
+		exit 1; \
+	fi; \
+	if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit((major === 22 && minor >= 12) || major > 22 ? 0 : 1)' 2>/dev/null; then \
+		echo "NodeSource installation did not provide Node.js >=22.12.0."; \
 		exit 1; \
 	fi
 
@@ -431,13 +463,82 @@ clean:
 	rm -rf $(BIN_DIR) $(DIST_DIR)
 
 hooks-install:
-	@git config core.hooksPath .githooks
-	@chmod +x .githooks/*
-	@echo "Installed git hooks from .githooks"
+	@set -eu; \
+		preflight_runner_pid=; preflight_watchdog_pid=; preflight_state_dir=; preflight_output_file=; preflight_git_output=; config_error=; value_file=; values_file=; error_file=; markers_file=; references_file=; tmp_hook=; managed_dir=; managed_hook=; local_path=; local_path_present=0; created_dir=0; install_started=0; activation_may_be_written=0; install_completed=0; \
+		. ./scripts/hook-config-preflight.sh; \
+		read_preflight_git() { preflight_git_output=; preflight_output_file="$$(mktemp "$${TMPDIR:-/tmp}/lopper-hooks-preflight.XXXXXX")" || return 1; run_preflight_git "$$@" >"$$preflight_output_file" || { status=$$?; rm -f "$$preflight_output_file"; preflight_output_file=; return "$$status"; }; preflight_git_output="$$(cat "$$preflight_output_file")"; rm -f "$$preflight_output_file"; preflight_output_file=; }; \
+		cleanup_preflight_temps() { trap - EXIT; cleanup_preflight_git; if [ "$$install_started" -eq 1 ] && [ "$$install_completed" -eq 0 ]; then config_restored=0; if [ "$$activation_may_be_written" -eq 1 ]; then if run_preflight_git git config --local --fixed-value --unset core.hooksPath "$$managed_dir" >/dev/null 2>"$$config_error"; then config_restored=1; else rollback_status=$$?; if [ "$$rollback_status" -eq 5 ] && [ ! -s "$$config_error" ]; then config_restored=1; fi; fi; fi; if [ "$$config_restored" -eq 1 ] || [ "$$activation_may_be_written" -eq 0 ]; then rollback_initial_hook "$$managed_hook" "$$tmp_hook" || echo "Unable to verify initial hook cleanup; retaining $$managed_hook" >&2; rm -f "$$tmp_hook"; tmp_hook=; [ "$$created_dir" -eq 0 ] || rmdir "$$managed_dir" 2>/dev/null || :; else echo "Unable to restore core.hooksPath; retaining managed hook at $$managed_hook" >&2; fi; fi; rm -f "$$config_error" "$$value_file" "$$values_file" "$$error_file" "$$markers_file" "$$references_file" "$$tmp_hook"; }; trap 'preflight_signal_status=129; preflight_handle_signal' HUP; trap 'preflight_signal_status=130; preflight_handle_signal' INT; trap 'preflight_signal_status=143; preflight_handle_signal' TERM; trap 'cleanup_preflight_temps' EXIT; \
+		source_hook=".githooks/pre-commit"; \
+		[ -f "$$source_hook" ] && [ ! -L "$$source_hook" ] || { echo "Missing reviewed pre-commit hook: $$source_hook" >&2; exit 1; }; \
+		read_preflight_git git rev-parse --path-format=absolute --git-common-dir; common_dir="$$preflight_git_output"; \
+		managed_dir="$$common_dir/lopper-hooks"; \
+		managed_hook="$$managed_dir/pre-commit"; \
+		config_error="$$(mktemp)"; \
+		read_config() { preflight_git_output=; read_preflight_git "$$@" 2>"$$config_error" && { value="$$preflight_git_output"; value_present=1; return 0; }; status=$$?; [ "$$status" -eq 1 ] && [ ! -s "$$config_error" ] && { value=; value_present=0; return 0; }; cat "$$config_error" >&2; exit "$$status"; }; \
+		read_config git config --get core.hooksPath; effective_path="$$value"; effective_path_present="$$value_present"; \
+		read_config git config --local --get core.hooksPath; local_path="$$value"; local_path_present="$$value_present"; \
+		refresh_hook() { \
+			set -- refresh; \
+			[ "$$local_path_present" -eq 0 ] || set -- "$$@" --local "$$local_path"; \
+			[ "$$effective_path_present" -eq 0 ] || set -- "$$@" --effective "$$effective_path"; \
+			read_preflight_git python3 -B scripts/refresh-hook-snapshot.py "$$@"; \
+			echo "Installed full-CI pre-commit hook at $$preflight_git_output/pre-commit"; \
+		}; \
+		case "$$effective_path" in "$$managed_dir"/snapshot-*) \
+			[ "$$local_path" = "$$effective_path" ] || { echo "Refusing to replace existing core.hooksPath: $$effective_path" >&2; exit 1; }; \
+			refresh_hook; exit 0;; \
+		esac; \
+		case "$$effective_path:$$local_path" in \
+			:|"$$managed_dir":|"$$managed_dir":"$$managed_dir"|.githooks:.githooks) ;; \
+			*) echo "Refusing to replace existing core.hooksPath: $$effective_path" >&2; exit 1 ;; \
+		esac; \
+		if [ "$$local_path" != "$$managed_dir" ]; then read_config git config --local --fixed-value --get-all core.hooksPath "$$managed_dir"; [ "$$value_present" -eq 0 ] || { echo "Refusing shadowed managed core.hooksPath" >&2; exit 1; }; fi; \
+		install_started=1; \
+		if [ ! -e "$$managed_dir" ]; then created_dir=1; mkdir -p "$$managed_dir"; fi; \
+		[ -d "$$managed_dir" ] && [ ! -L "$$managed_dir" ] || { echo "Unsafe managed hook directory: $$managed_dir" >&2; exit 1; }; \
+		if [ -L "$$managed_hook" ]; then \
+			echo "Unsafe managed pre-commit hook: $$managed_hook" >&2; exit 1; \
+		elif [ -e "$$managed_hook" ]; then \
+			[ -f "$$managed_hook" ] && [ ! -L "$$managed_hook" ] || { echo "Unsafe managed pre-commit hook: $$managed_hook" >&2; exit 1; }; \
+			[ -x "$$managed_hook" ] || { echo "Managed pre-commit hook is not executable: $$managed_hook" >&2; exit 1; }; \
+			install_started=0; refresh_hook; exit 0; \
+		else \
+			if [ "$$local_path" != "$$managed_dir" ] && { [ -e "$$common_dir/config.lock" ] || [ -L "$$common_dir/config.lock" ]; }; then echo "Cannot install managed hook while Git configuration is locked" >&2; exit 1; fi; \
+			tmp_hook="$$(mktemp "$$managed_dir/pre-commit.XXXXXX")"; \
+			cp "$$source_hook" "$$tmp_hook"; chmod 755 "$$tmp_hook"; if ! ln "$$tmp_hook" "$$managed_hook" 2>/dev/null; then mv -n "$$tmp_hook" "$$managed_hook"; [ ! -e "$$tmp_hook" ] || { echo "Concurrent managed hook publication; leaving existing hook untouched" >&2; exit 1; }; fi; \
+		fi; \
+		if [ "$$local_path_present" -eq 0 ] || [ "$$local_path" != "$$managed_dir" ]; then activation_may_be_written=1; activation_status=0; run_preflight_git git config --local --add core.hooksPath "$$managed_dir" || activation_status=$$?; if [ "$$activation_status" -ne 0 ]; then [ "$$activation_status" -eq 124 ] || activation_may_be_written=0; exit "$$activation_status"; fi; fi; \
+		read_config git config --get core.hooksPath; \
+		if [ "$$value" != "$$managed_dir" ]; then \
+			echo "Unable to activate managed core.hooksPath" >&2; exit 1; \
+		fi; \
+		install_completed=1; echo "Installed full-CI pre-commit hook at $$managed_hook"
 
 hooks-uninstall:
-	@git config --unset core.hooksPath || true
-	@echo "Removed custom core.hooksPath hook configuration"
+	@set -eu; \
+		unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT; \
+		value_file=; values_file=; error_file=; markers_file=; references_file=; config_error=; \
+		preflight_runner_pid=; preflight_watchdog_pid=; preflight_state_dir=; preflight_output_file=; preflight_git_output=; \
+		. ./scripts/hook-config-preflight.sh; \
+		read_preflight_git() { preflight_git_output=; preflight_output_file="$$(mktemp "$${TMPDIR:-/tmp}/lopper-hooks-preflight.XXXXXX")" || return 1; run_preflight_git "$$@" >"$$preflight_output_file" || { status=$$?; rm -f "$$preflight_output_file"; preflight_output_file=; return "$$status"; }; preflight_git_output="$$(cat "$$preflight_output_file")"; rm -f "$$preflight_output_file"; preflight_output_file=; }; \
+		cleanup_preflight_temps() { cleanup_preflight_git; rm -f "$$config_error"; }; trap 'preflight_signal_status=129; preflight_handle_signal' HUP; trap 'preflight_signal_status=130; preflight_handle_signal' INT; trap 'preflight_signal_status=143; preflight_handle_signal' TERM; trap 'cleanup_preflight_temps' EXIT; \
+		read_preflight_git git rev-parse --path-format=absolute --absolute-git-dir; git_dir="$$preflight_git_output"; \
+		read_preflight_git git rev-parse --path-format=absolute --git-common-dir; common_dir="$$preflight_git_output"; \
+		managed_dir="$$common_dir/lopper-hooks"; \
+		config_error="$$(mktemp)"; \
+		read_preflight_git git config --local --get core.hooksPath 2>"$$config_error" || { status=$$?; [ "$$status" -eq 1 ] && [ ! -s "$$config_error" ] || { cat "$$config_error" >&2; exit "$$status"; }; }; configured_path="$$preflight_git_output"; \
+		case "$$configured_path" in "$$managed_dir"/snapshot-*) \
+			run_preflight_git python3 -B scripts/refresh-hook-snapshot.py uninstall --local "$$configured_path"; \
+			echo "Removed managed core.hooksPath hook configuration; retained hook generations"; exit 0;; \
+		esac; \
+		for generation in "$$managed_dir"/snapshot-*; do \
+			[ -d "$$generation" ] && [ ! -L "$$generation" ] || continue; \
+			case "$$configured_path" in "$$managed_dir"|.githooks) run_preflight_git python3 -B scripts/refresh-hook-snapshot.py uninstall --local "$$configured_path";; esac; \
+			echo "Retained managed hook generations"; exit 0; \
+		done; \
+		case "$$configured_path" in "$$managed_dir"|.githooks) run_preflight_git python3 -B scripts/refresh-hook-snapshot.py uninstall --local "$$configured_path";; esac; \
+		echo "Removed managed core.hooksPath hook configuration"; \
+		sh scripts/cleanup-hook-snapshot.sh --guard-legacy --managed-dir "$$managed_dir" --common-dir "$$common_dir" --git-dir "$$git_dir"
 
 vscode-extension-install:
 	cd $(VSCODE_EXTENSION_DIR) && npm ci
@@ -451,3 +552,16 @@ vscode-extension-test:
 vscode-extension-package:
 	mkdir -p $(DIST_DIR)
 	cd $(VSCODE_EXTENSION_DIR) && npx @vscode/vsce package --out "../../$(VSCODE_EXTENSION_PACKAGE_PATH)"
+
+.PHONY: test-tui tui-demo
+test-tui: build
+	$(GO_TEST) ./internal/ui ./internal/cli
+	python3 -B -m unittest scripts/test_tui_test.py
+	python3 -B scripts/test_tui.py --binary "$(BIN_DIR)/$(BINARY_NAME)"
+
+tui-demo: build
+	$(BIN_DIR)/$(BINARY_NAME) tui --repo testdata/ui/pty-fixture --language js-ts --sort name --page-size 1
+
+.PHONY: source-size-report
+source-size-report:
+	python3 scripts/source_size_report.py --base "$(DUPLICATION_BASE)" --dupl-version "$(DUPL_VERSION)" --threshold "$(DUPLICATION_TOKEN_THRESHOLD)"

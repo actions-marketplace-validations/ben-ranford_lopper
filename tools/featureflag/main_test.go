@@ -18,7 +18,8 @@ const graduateFeatureCatalog = `[
     "code": "LOP-FEAT-0001",
     "name": "preview-flag",
     "description": "Preview behavior",
-    "lifecycle": "preview"
+    "lifecycle": "preview",
+    "explicitOnly": true
   },
   {
     "code": "LOP-FEAT-0002",
@@ -1093,6 +1094,100 @@ func TestRunPREnforceFeaturePRAllowsGraduationOnly(t *testing.T) {
 	}
 }
 
+func TestRunPREnforceValidatesFeatureCodeContinuity(t *testing.T) {
+	const previousCatalog = `[
+  {
+    "code": "LOP-FEAT-0001",
+    "name": "original-feature",
+    "description": "Original behavior",
+    "lifecycle": "preview"
+  }
+]`
+
+	for _, tc := range []struct {
+		name     string
+		catalog  string
+		previous string
+		want     string
+	}{
+		{
+			name: "rejects recycled code",
+			catalog: `[
+  {
+    "code": "LOP-FEAT-0001",
+    "name": "replacement-feature",
+    "description": "Replacement behavior",
+    "lifecycle": "preview"
+  }
+]`,
+			want: "must retain its previous canonical name in `deprecatedNames`",
+		},
+		{
+			name:    "rejects removed code",
+			catalog: `[]`,
+			want:    "must remain in the feature catalog",
+		},
+		{
+			name: "allows rename with deprecated name",
+			catalog: `[
+  {
+    "code": "LOP-FEAT-0001",
+    "name": "renamed-feature",
+    "deprecatedNames": ["original-feature"],
+    "description": "Renamed behavior",
+    "lifecycle": "preview"
+  }
+]`,
+		},
+		{
+			name: "allows chained rename that retires older alias",
+			previous: `[
+  {
+    "code": "LOP-FEAT-0001",
+    "name": "renamed-feature",
+    "deprecatedNames": ["original-feature"],
+    "description": "Renamed behavior",
+    "lifecycle": "preview"
+  }
+]`,
+			catalog: `[
+  {
+    "code": "LOP-FEAT-0001",
+    "name": "latest-feature",
+    "deprecatedNames": ["renamed-feature"],
+    "description": "Latest behavior",
+    "lifecycle": "preview"
+  }
+]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFeatureCatalog(t, root, tc.catalog)
+			previousPath := "previous-features.json"
+			previous := previousCatalog
+			if tc.previous != "" {
+				previous = tc.previous
+			}
+			testutil.MustWriteFile(t, filepath.Join(root, previousPath), previous)
+			t.Chdir(root)
+
+			output, err := captureStdout(t, func() error {
+				return run([]string{"pr-enforce", "--pr-title", "chore(ci): preserve immutable feature codes", "--previous-catalog", previousPath})
+			})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("expected controlled rename to pass, got %v\n%s", err, output)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v\n%s", tc.want, err, output)
+			}
+		})
+	}
+}
+
 func TestRunPREnforceRejectsStableAddedFlag(t *testing.T) {
 	root := t.TempDir()
 	writeFeatureCatalog(t, root, `[
@@ -1447,6 +1542,59 @@ func TestRunReleasePRComment(t *testing.T) {
 	}
 }
 
+func TestRunReleasePRCommentListsStampedPreviewCandidate(t *testing.T) {
+	registry, err := featureflags.NewRegistry([]featureflags.Flag{
+		{
+			Code:               "LOP-FEAT-0001",
+			Name:               "shipped-preview-flag",
+			Description:        "Preview behavior that already shipped",
+			Lifecycle:          featureflags.LifecyclePreview,
+			FirstStableRelease: "v1.5.0",
+		},
+		{
+			Code:        "LOP-FEAT-0002",
+			Name:        "stable-flag",
+			Description: "Stable behavior",
+			Lifecycle:   featureflags.LifecycleStable,
+		},
+	})
+	if err != nil {
+		t.Fatalf("new registry: %v", err)
+	}
+	oldValidate := validateDefaultRegistryFn
+	oldValidateLocks := validateDefaultReleaseLocksFn
+	oldDefaultRegistry := defaultRegistryFn
+	t.Cleanup(func() {
+		validateDefaultRegistryFn = oldValidate
+		validateDefaultReleaseLocksFn = oldValidateLocks
+		defaultRegistryFn = oldDefaultRegistry
+	})
+	validateDefaultRegistryFn = func() error { return nil }
+	validateDefaultReleaseLocksFn = func() error { return nil }
+	defaultRegistryFn = func() *featureflags.Registry { return registry }
+
+	root := t.TempDir()
+	t.Chdir(root)
+	previousCatalog := "previous-features.json"
+	testutil.MustWriteFile(t, filepath.Join(root, previousCatalog), `[]`)
+
+	output, err := captureStdout(t, func() error {
+		return run([]string{
+			"release-pr-comment",
+			"--release", "v1.5.1",
+			"--previous-catalog", previousCatalog,
+		})
+	})
+	if err != nil {
+		t.Fatalf("run release-pr-comment: %v", err)
+	}
+	for _, want := range []string{"### Graduation candidates", "`LOP-FEAT-0001` `shipped-preview-flag`"} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("expected release PR comment to contain %q, got %s", want, output)
+		}
+	}
+}
+
 func TestRunReleasePRCommentRejectsCatalogErrors(t *testing.T) {
 	oldValidate := validateDefaultRegistryFn
 	oldValidateLocks := validateDefaultReleaseLocksFn
@@ -1511,7 +1659,18 @@ func TestRunReleasePRCommentRejectsInjectedErrors(t *testing.T) {
 	}
 
 	if got := graduationCandidatePreviewFlags(testRegistry(t).Flags()); len(got) != 1 || got[0].Code != "LOP-FEAT-0001" {
-		t.Fatalf("expected only unstamped preview flags as candidates, got %#v", got)
+		t.Fatalf("expected preview lifecycle flags as candidates, got %#v", got)
+	}
+}
+
+func TestGraduationCandidatePreviewFlagsPreserveShippingHistory(t *testing.T) {
+	candidates := graduationCandidatePreviewFlags([]featureflags.Flag{
+		{Code: "LOP-FEAT-0001", Name: "unstamped-preview", Lifecycle: featureflags.LifecyclePreview},
+		{Code: "LOP-FEAT-0002", Name: "shipped-preview", Lifecycle: featureflags.LifecyclePreview, FirstStableRelease: "v1.5.0"},
+		{Code: "LOP-FEAT-0003", Name: "stable", Lifecycle: featureflags.LifecycleStable, FirstStableRelease: "v1.5.0"},
+	})
+	if len(candidates) != 2 || candidates[0].Code != "LOP-FEAT-0001" || candidates[1].Code != "LOP-FEAT-0002" {
+		t.Fatalf("graduation candidates = %#v, want both preview flags regardless of shipping history", candidates)
 	}
 }
 
@@ -1623,13 +1782,6 @@ func TestFormatReleasePRCommentWithoutCandidates(t *testing.T) {
 	registry, err := featureflags.NewRegistry([]featureflags.Flag{
 		{
 			Code:               "LOP-FEAT-0001",
-			Name:               "preview-flag",
-			Description:        "Preview behavior",
-			Lifecycle:          featureflags.LifecyclePreview,
-			FirstStableRelease: "v1.5.0",
-		},
-		{
-			Code:               "LOP-FEAT-0002",
 			Name:               "stable-flag",
 			Description:        "Stable behavior",
 			Lifecycle:          featureflags.LifecycleStable,
@@ -1644,7 +1796,7 @@ func TestFormatReleasePRCommentWithoutCandidates(t *testing.T) {
 		t.Fatalf("manifest: %v", err)
 	}
 	output := formatReleasePRComment("v1.5.0", registry.Flags(), manifest, registry.Flags(), true, "")
-	if !strings.Contains(output, "No preview flags are shipping in their first stable release candidate.") {
+	if !strings.Contains(output, "No preview flags are currently available for graduation.") {
 		t.Fatalf("expected no-candidate note, got %s", output)
 	}
 	if strings.Contains(output, "### Graduation candidates") {
@@ -1764,13 +1916,32 @@ func assertGraduateFeature(t *testing.T, ref string) {
 			t.Fatalf("run graduate: %v", err)
 		}
 		flags := readFeatureCatalog(t, catalogDir)
-		if flags[0].Code != "LOP-FEAT-0001" || flags[0].Lifecycle != featureflags.LifecycleStable {
+		if flags[0].Code != "LOP-FEAT-0001" || flags[0].Lifecycle != featureflags.LifecycleStable || flags[0].ExplicitOnly {
 			t.Fatalf("expected preview flag to graduate, got %#v", flags[0])
 		}
+		assertGraduatedFeatureDefaults(t, flags)
 		if !strings.Contains(output, "graduated LOP-FEAT-0001 preview-flag to stable") {
 			t.Fatalf("expected graduation output, got %q", output)
 		}
 	})
+}
+
+func assertGraduatedFeatureDefaults(t *testing.T, flags []featureflags.Flag) {
+	t.Helper()
+	registry, err := featureflags.NewRegistry(flags)
+	if err != nil {
+		t.Fatalf("read graduated registry: %v", err)
+	}
+	for _, channel := range []featureflags.Channel{featureflags.ChannelDev, featureflags.ChannelRolling, featureflags.ChannelRelease} {
+		resolved, err := registry.Resolve(featureflags.ResolveOptions{Channel: channel})
+		if err != nil || !resolved.Enabled("preview-flag") {
+			t.Fatalf("graduated feature default for %s: enabled=%t err=%v", channel, resolved.Enabled("preview-flag"), err)
+		}
+		resolved, err = registry.Resolve(featureflags.ResolveOptions{Channel: channel, Disable: []string{"preview-flag"}})
+		if err != nil || resolved.Enabled("preview-flag") {
+			t.Fatalf("graduated feature explicit disable for %s: enabled=%t err=%v", channel, resolved.Enabled("preview-flag"), err)
+		}
+	}
 }
 
 func assertRunErrorContains(t *testing.T, name string, args []string, want string) {
@@ -1805,7 +1976,7 @@ func applyReleaseDeltaArgs(release string) []string {
 	return []string{"apply-release-delta", "--release", release, "--delta", releaseDeltaPath}
 }
 
-func assertApplyReleaseDeltaError(t *testing.T, catalog string, applyRelease string, deltaRelease string, want string, updates ...releaseDeltaUpdate) {
+func assertApplyReleaseDeltaError(t *testing.T, catalog, applyRelease, deltaRelease, want string, updates ...releaseDeltaUpdate) {
 	t.Helper()
 	root := t.TempDir()
 	writeFeatureCatalog(t, root, catalog)
@@ -1830,7 +2001,7 @@ func readFeatureCatalog(t *testing.T, catalogDir string) []featureflags.Flag {
 	return flags
 }
 
-func writeReleaseDeltaFile(t *testing.T, root string, release string, updates ...releaseDeltaUpdate) {
+func writeReleaseDeltaFile(t *testing.T, root, release string, updates ...releaseDeltaUpdate) {
 	t.Helper()
 
 	data, err := formatReleaseDelta(releaseDelta{Release: release, Updates: updates})

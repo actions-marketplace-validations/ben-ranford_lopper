@@ -14,6 +14,12 @@ type ResolveOptions struct {
 	Disable []string
 }
 
+// Overrides is one independently validated source of explicit feature choices.
+type Overrides struct {
+	Enable  []string
+	Disable []string
+}
+
 type Set struct {
 	enabled      map[string]bool
 	byCode       map[string]Flag
@@ -62,11 +68,32 @@ func (r *Registry) Resolve(opts ResolveOptions) (Set, error) {
 	}, nil
 }
 
+// ResolveLayers applies explicit layers in increasing precedence after opts.
+// Each layer retains its validation and deprecation diagnostics even when a
+// later layer overrides its choice for the same canonical feature code.
+func (r *Registry) ResolveLayers(opts ResolveOptions, layers ...Overrides) (Set, error) {
+	if r == nil {
+		r = DefaultRegistry()
+	}
+	resolved, err := r.Resolve(opts)
+	if err != nil {
+		return Set{}, err
+	}
+	for _, layer := range layers {
+		deprecations, err := r.applyExplicitOverrides(resolved.enabled, layer.Enable, layer.Disable)
+		if err != nil {
+			return Set{}, err
+		}
+		resolved.deprecations = mergeDeprecatedReferences(resolved.deprecations, deprecations)
+	}
+	return resolved, nil
+}
+
 func (r *Registry) channelDefaults(channel Channel) map[string]bool {
 	enabled := make(map[string]bool, len(r.flags))
 	enableAll := channel == ChannelRolling
 	for _, flag := range r.flags {
-		enabled[flag.Code] = enableAll || flag.Lifecycle == LifecycleStable
+		enabled[flag.Code] = !flag.ExplicitOnly && (enableAll || flag.Lifecycle == LifecycleStable)
 	}
 	return enabled
 }
@@ -77,11 +104,14 @@ func (r *Registry) applyReleaseLockDefaults(channel Channel, lock *ReleaseLock, 
 	}
 	for _, ref := range lock.DefaultOn {
 		flag, _ := r.Lookup(ref)
+		if flag.ExplicitOnly {
+			continue
+		}
 		enabled[flag.Code] = true
 	}
 }
 
-func (r *Registry) applyExplicitOverrides(enabled map[string]bool, enable []string, disable []string) ([]DeprecatedReference, error) {
+func (r *Registry) applyExplicitOverrides(enabled map[string]bool, enable, disable []string) ([]DeprecatedReference, error) {
 	explicitEnable, enableDeprecations, err := r.resolveRefs(enable)
 	if err != nil {
 		return nil, err
@@ -251,4 +281,18 @@ func mergeDeprecatedReferences(groups ...[]DeprecatedReference) []DeprecatedRefe
 		}
 	}
 	return merged
+}
+
+// WithOverrides returns an independent set with explicit choices applied, retaining
+// all unrelated feature decisions and diagnostics from the original resolution.
+func (s *Set) WithOverrides(overrides Overrides) (Set, error) {
+	registry := &Registry{byCode: s.byCode, byName: s.byName}
+	result := *s
+	result.enabled = s.Snapshot()
+	deprecations, err := registry.applyExplicitOverrides(result.enabled, overrides.Enable, overrides.Disable)
+	if err != nil {
+		return Set{}, err
+	}
+	result.deprecations = mergeDeprecatedReferences(s.deprecations, deprecations)
+	return result, nil
 }

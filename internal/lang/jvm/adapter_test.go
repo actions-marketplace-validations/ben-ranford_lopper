@@ -304,68 +304,31 @@ func TestAdapterDetectRejectsEscapingSymlinkSignals(t *testing.T) {
 	})
 }
 
-func TestAdapterAnalyseSkipsOversizedGradleManifest(t *testing.T) {
+func TestAdapterAnalyseAcceptsLargeGradleManifest(t *testing.T) {
 	repo := t.TempDir()
-	testutil.MustWriteFile(t, filepath.Join(repo, buildGradleName), strings.Repeat("a", maxScannableJVMBuildFile+1))
-	testutil.MustWriteFile(t, filepath.Join(repo, "src", "main", "java", testFileAppJava), "class App {}\n")
-
-	reportData, err := NewAdapter().Analyse(context.Background(), language.Request{
-		RepoPath: repo,
-		TopN:     1,
-	})
-	if err != nil {
-		t.Fatalf(errAnalyseFmt, err)
-	}
-	warnings := strings.Join(reportData.Warnings, "\n")
-	if !strings.Contains(warnings, "unable to read build.gradle: "+safeReadTooLargeMessage()) {
-		t.Fatalf("expected oversized build warning, got %#v", reportData.Warnings)
-	}
-	if !strings.Contains(warnings, "no JVM dependencies discovered") {
-		t.Fatalf("expected dependency-discovery warning after oversized build skip, got %#v", reportData.Warnings)
+	testutil.MustWriteFile(t, filepath.Join(repo, buildGradleName), strings.Repeat(" ", maxScannableJVMBuildFile+1)+"implementation 'org.example:late:1'\n")
+	testutil.MustWriteFile(t, filepath.Join(repo, "Main.java"), "import org.example.Widget;\nclass Main { Widget value; }\n")
+	result := analyseJVMReport(t, language.Request{RepoPath: repo, TopN: 1})
+	assertSingleDependencyUsage(t, result.Dependencies, "late", "expected declaration after former2MiB limit")
+	if strings.Contains(strings.Join(result.Warnings, "\n"), "unable to read build.gradle") {
+		t.Fatalf("unexpected bounded manifest warning: %v", result.Warnings)
 	}
 }
 
-func TestAdapterAnalyseSkipsOversizedGradleCatalogInputs(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		oversized   string
-		warningText string
-	}{
-		{
-			name:        "oversized settings.gradle.kts",
-			oversized:   "settings.gradle.kts",
-			warningText: "unable to read settings.gradle.kts: file exceeds size limit",
-		},
-		{
-			name:        "oversized gradle/libs.versions.toml",
-			oversized:   filepath.Join("gradle", "libs.versions.toml"),
-			warningText: "unable to read gradle/libs.versions.toml: file exceeds size limit",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+func TestAdapterAnalyseAcceptsLargeGradleCatalogInputs(t *testing.T) {
+	for _, name := range []string{"settings.gradle.kts", filepath.Join("gradle", "libs.versions.toml")} {
+		t.Run(name, func(t *testing.T) {
 			repo := t.TempDir()
-			testutil.MustWriteFile(t, filepath.Join(repo, buildGradleKTSName), `
-dependencies {
-  implementation("com.squareup.okhttp3:okhttp:4.12.0")
-}
-`)
-			testutil.MustWriteFile(t, filepath.Join(repo, tc.oversized), strings.Repeat("a", shared.GradleManifestByteLimit+1))
-			testutil.MustWriteFile(t, filepath.Join(repo, "src", "main", "kotlin", testFileMainKT), `
-import okhttp3.OkHttpClient
-fun runClient() { OkHttpClient() }
-`)
-
-			reportData := analyseJVMReport(t, language.Request{RepoPath: repo, TopN: 5})
-			if !strings.Contains(strings.Join(reportData.Warnings, "\n"), tc.warningText) {
-				t.Fatalf("expected oversized manifest warning, got %#v", reportData.Warnings)
+			testutil.MustWriteFile(t, filepath.Join(repo, buildGradleKTSName), `dependencies { implementation("com.squareup.okhttp3:okhttp:4.12.0") }`)
+			testutil.MustWriteFile(t, filepath.Join(repo, name), strings.Repeat(" ", shared.GradleManifestByteLimit+1))
+			testutil.MustWriteFile(t, filepath.Join(repo, "src", "main", "kotlin", testFileMainKT), "import okhttp3.OkHttpClient\nfun runClient() { OkHttpClient() }\n")
+			result := analyseJVMReport(t, language.Request{RepoPath: repo, TopN: 5})
+			if strings.Contains(strings.Join(result.Warnings, "\n"), "unable to read") {
+				t.Fatalf("unexpected catalog warning: %v", result.Warnings)
 			}
-			assertSingleDependencyUsage(t, reportData.Dependencies, "okhttp", "expected direct Gradle dependency analysis to continue")
+			assertSingleDependencyUsage(t, result.Dependencies, "okhttp", "expected direct Gradle dependency analysis to continue")
 		})
 	}
-}
-
-func safeReadTooLargeMessage() string {
-	return "file exceeds size limit"
 }
 
 func TestJVMSourceScanSkipsOversizedFiles(t *testing.T) {
@@ -596,5 +559,114 @@ func assertSingleDependencyUsage(t *testing.T, dependencies []report.DependencyR
 	}
 	if dependencies[0].Name != wantName || dependencies[0].UsedExportsCount == 0 {
 		t.Fatalf("%s, got %#v", failureMessage, dependencies)
+	}
+}
+
+func TestJVMSharedReportBuilderParity(t *testing.T) {
+	first := report.Location{File: "A.java", Line: 2, Column: 1}
+	second := report.Location{File: "B.kt", Line: 3, Column: 1}
+	removal := report.Recommendation{
+		Code: "remove-unused-dependency", Priority: "high",
+		Message:   "No used imports were detected for this dependency; consider removing it.",
+		Rationale: "Unused dependencies increase attack and maintenance surface.",
+	}
+	for _, tc := range []struct {
+		name     string
+		scan     scanResult
+		want     report.DependencyReport
+		warnings []string
+	}{
+		{
+			name: "nil files",
+			want: report.DependencyReport{Name: "dep", Language: "jvm", TopUsedSymbols: []report.SymbolUsage{},
+				UsedImports: []report.ImportUse{}, UnusedImports: []report.ImportUse{}, Recommendations: []report.Recommendation{}},
+			warnings: []string{"no imports found for dependency dep"},
+		},
+		{
+			name: "empty files", scan: scanResult{Files: []fileScan{}},
+			want: report.DependencyReport{Name: "dep", Language: "jvm", TopUsedSymbols: []report.SymbolUsage{},
+				UsedImports: []report.ImportUse{}, UnusedImports: []report.ImportUse{}, Recommendations: []report.Recommendation{}},
+			warnings: []string{"no imports found for dependency dep"},
+		},
+		{
+			name: "mixed usage across files",
+			scan: scanResult{Files: []fileScan{
+				{Imports: []importBinding{
+					{Dependency: "DEP", Module: "example", Name: "Beta", Local: "b", Location: first},
+					{Dependency: "dep", Module: "example", Name: "Alpha", Local: "a", Location: first},
+					{Dependency: "dep", Module: "example", Name: "Idle", Local: "i", Location: first},
+					{Dependency: "dep", Module: "example", Name: "Zed", Local: "z", Location: first},
+					{Dependency: "other", Name: "Ignored", Local: "o"},
+				}, Usage: map[string]int{"a": 2, "b": 5, "o": 99}},
+				{Imports: []importBinding{
+					{Dependency: "dep", Module: "example", Name: "Alpha", Local: "alias", Location: second},
+					{Dependency: "dep", Module: "example", Name: "Beta", Local: "unusedAlias", Location: second},
+				}, Usage: map[string]int{"alias": 3}},
+			}},
+			want: report.DependencyReport{Name: "dep", Language: "jvm", UsedExportsCount: 2, TotalExportsCount: 4, UsedPercent: 50,
+				TopUsedSymbols: []report.SymbolUsage{{Name: "Alpha", Count: 5}, {Name: "Beta", Count: 5}},
+				UsedImports: []report.ImportUse{
+					{Name: "Alpha", Module: "example", Locations: []report.Location{first, second}},
+					{Name: "Beta", Module: "example", Locations: []report.Location{first}},
+				},
+				UnusedImports: []report.ImportUse{
+					{Name: "Idle", Module: "example", Locations: []report.Location{first}},
+					{Name: "Zed", Module: "example", Locations: []report.Location{first}},
+				}, Recommendations: []report.Recommendation{}},
+			warnings: []string{},
+		},
+		{
+			name: "unused removal advice",
+			scan: scanResult{Files: []fileScan{{Imports: []importBinding{
+				{Dependency: "dep", Module: "example", Name: "Idle", Local: "i", Location: first},
+			}}}},
+			want: report.DependencyReport{Name: "dep", Language: "jvm", TotalExportsCount: 1,
+				TopUsedSymbols: []report.SymbolUsage{}, UsedImports: []report.ImportUse{},
+				UnusedImports:   []report.ImportUse{{Name: "Idle", Module: "example", Locations: []report.Location{first}}},
+				Recommendations: []report.Recommendation{removal}},
+			warnings: []string{},
+		},
+		{
+			name: "wildcard conservative usage",
+			scan: scanResult{Files: []fileScan{{Imports: []importBinding{
+				{Dependency: "dep", Module: "example", Name: "*", Local: "*", Wildcard: true, Location: first},
+			}}}},
+			want: report.DependencyReport{Name: "dep", Language: "jvm", UsedExportsCount: 1, TotalExportsCount: 1, UsedPercent: 100,
+				TopUsedSymbols: []report.SymbolUsage{{Name: "*", Count: 1}},
+				UsedImports:    []report.ImportUse{{Name: "*", Module: "example", Locations: []report.Location{first}}},
+				UnusedImports:  []report.ImportUse{},
+				RiskCues:       []report.RiskCue{{Code: "wildcard-import", Severity: "medium", Message: "found wildcard imports for this dependency"}},
+				Recommendations: []report.Recommendation{{Code: "avoid-wildcard-imports", Priority: "medium",
+					Message: "Wildcard imports were detected; prefer explicit imports.", Rationale: "Explicit imports improve analysis precision and maintainability."}}},
+			warnings: []string{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, warnings := buildDependencyReport("dep", tc.scan)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("report mismatch:\ngot  %#v\nwant %#v", got, tc.want)
+			}
+			if !reflect.DeepEqual(warnings, tc.warnings) {
+				t.Fatalf("warnings mismatch: got %#v want %#v", warnings, tc.warnings)
+			}
+		})
+	}
+}
+
+func TestJVMReportRankingPreservesConfidenceInputs(t *testing.T) {
+	scan := scanResult{Files: []fileScan{{Imports: []importBinding{
+		{Dependency: "explicit", Module: "example", Name: "Idle", Local: "idle"},
+		{Dependency: "wildcard", Module: "example", Name: "*", Local: "*", Wildcard: true},
+	}}}}
+	dependencies, warnings := buildTopJVMDependencies(2, scan, report.DefaultRemovalCandidateWeights())
+	if !reflect.DeepEqual(warnings, []string{}) || len(dependencies) != 2 {
+		t.Fatalf("unexpected ranked result: %#v, warnings %#v", dependencies, warnings)
+	}
+	if dependencies[0].Name != "explicit" || dependencies[1].Name != "wildcard" {
+		t.Fatalf("unexpected ranking: %#v", dependencies)
+	}
+	high, low := dependencies[0].RemovalCandidate, dependencies[1].RemovalCandidate
+	if high == nil || low == nil || high.Confidence <= low.Confidence || low.Confidence <= 0 || high.Confidence > 100 {
+		t.Fatalf("expected precise imports to retain higher confidence than wildcard imports: high %#v low %#v", high, low)
 	}
 }

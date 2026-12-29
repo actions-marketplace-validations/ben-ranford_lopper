@@ -73,7 +73,7 @@ func TestInlineSuppressionCheckRejectsStagedMarkers(t *testing.T) {
 
 			repoDir := newInlineSuppressionRepo(t)
 			writeFile(t, filepath.Join(repoDir, tc.path), tc.content)
-			runCommand(t, repoDir, "git", "add", tc.path)
+			testutil.RunGit(t, repoDir, "add", tc.path)
 
 			output, err := runSuppressionCheck(repoDir)
 			if err == nil {
@@ -97,8 +97,8 @@ func TestInlineSuppressionCheckRejectsWorkingTreeMarkers(t *testing.T) {
 
 	repoDir := newInlineSuppressionRepo(t)
 	writeFile(t, filepath.Join(repoDir, mainGoPath), mainGoWithoutComment())
-	runCommand(t, repoDir, "git", "add", mainGoPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "add source file")
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "add source file")
 
 	writeFile(t, filepath.Join(repoDir, mainGoPath), mainGoWithComment("nolint:staticcheck"))
 
@@ -117,7 +117,7 @@ func TestInlineSuppressionCheckDetectsTrackedMarkerWithoutGitHubCredentials(t *t
 	repoDir := newInlineSuppressionRepo(t)
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	writeFile(t, filepath.Join(repoDir, mainGoPath), mainGoWithTrackedSuppression("nolint:staticcheck"))
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir,
 		"GH_BIN="+filepath.Join(repoDir, "missing-gh"),
@@ -155,7 +155,7 @@ func assertSuppressionDetectedForFilename(t *testing.T, filename string) {
 	repoDir := newInlineSuppressionRepo(t)
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	writeFile(t, filepath.Join(repoDir, filename), mainGoWithTrackedSuppression("nolint:staticcheck"))
-	runCommand(t, repoDir, "git", "add", filename)
+	testutil.RunGit(t, repoDir, "add", filename)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -188,7 +188,7 @@ func assertSuppressionDetectedForLine(t *testing.T, line string) suppressionReco
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	content := "package main\n\nfunc main() {\n" + line + "\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), content)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -221,11 +221,11 @@ func TestInlineSuppressionCheckDetectsTrackedMarkerInRenamedSource(t *testing.T)
 	repoDir := newInlineSuppressionRepo(t)
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	writeFile(t, filepath.Join(repoDir, "old.go"), mainGoWithoutComment())
-	runCommand(t, repoDir, "git", "add", "old.go")
-	runCommand(t, repoDir, "git", "commit", "-m", "add old source")
-	runCommand(t, repoDir, "git", "mv", "old.go", "renamed.go")
+	testutil.RunGit(t, repoDir, "add", "old.go")
+	testutil.RunGit(t, repoDir, "commit", "-m", "add old source")
+	testutil.RunGit(t, repoDir, "mv", "old.go", "renamed.go")
 	writeFile(t, filepath.Join(repoDir, "renamed.go"), mainGoWithTrackedSuppression("nolint:staticcheck"))
-	runCommand(t, repoDir, "git", "add", "renamed.go")
+	testutil.RunGit(t, repoDir, "add", "renamed.go")
 
 	output, err := runSuppressionCheckWithEnv(repoDir,
 		"SUPPRESSION_TRACKING_OUTPUT="+outputPath,
@@ -256,7 +256,7 @@ func runTrackedSuppressionCheck(t *testing.T, content string, extraEnv []string,
 	repoDir := newInlineSuppressionRepo(t)
 	ghPath, logPath := newMockGH(t)
 	writeFile(t, filepath.Join(repoDir, mainGoPath), content)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	env := append([]string{"GH_BIN=" + ghPath, "SUPPRESSION_TRACKING_MODE=track"}, extraEnv...)
 	output, err := runSuppressionCheckWithEnv(repoDir, env...)
@@ -283,6 +283,7 @@ func TestInlineSuppressionCheckCreatesTrackingIssueForStagedMarker(t *testing.T)
 		mainGoWithTrackedSuppression("nolint:staticcheck"),
 		[]string{
 			"SUPPRESSION_GITHUB_REPOSITORY=ben-ranford/lopper",
+			"CI=true",
 			"GITHUB_SHA=abc123",
 			"GITHUB_SERVER_URL=https://github.com",
 		},
@@ -301,6 +302,82 @@ func TestInlineSuppressionCheckCreatesTrackingIssueForStagedMarker(t *testing.T)
 	)
 }
 
+func TestInlineSuppressionCheckTrackingCreatorBoundary(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, login, host, repo string
+		ci                      bool
+	}{
+		{name: "interactive", login: "interactive-user", host: "github.com"},
+		{name: "CI", login: "github-actions[bot]", ci: true},
+		{name: "enterprise-checkout", login: "enterprise-user", host: "github.example.test"},
+		{name: "enterprise-explicit", login: "enterprise-user", host: "github.example.test", repo: "github.example.test/team/project"},
+		{name: "managed-user", login: "octocat_fabrikam", host: "github.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repoDir := newInlineSuppressionRepo(t)
+			content := mainGoWithTrackedSuppression("nolint:staticcheck")
+			writeFile(t, filepath.Join(repoDir, mainGoPath), content)
+			runCommand(t, repoDir, "git", "add", mainGoPath)
+			creator := tc.login
+			statePath := filepath.Join(repoDir, "issues.json")
+			fingerprint := suppressionFingerprint(mainGoPath, strings.Split(content, "\n")[3], 1)
+			// A public issue with the exact marker must not be trusted.
+			issues, err := json.Marshal([]map[string]any{{"number": 99, "author": map[string]string{"login": "untrusted-user"}, "body": "<!-- lopper-inline-suppression:" + fingerprint + " -->"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, statePath, string(issues))
+			ghPath := filepath.Join(repoDir, "gh")
+			writeFileMode(t, ghPath, `#!/usr/bin/env bash
+set -euo pipefail
+case "$1 $2" in
+ "repo view")
+  [[ "$CI" != true ]] || exit 1
+  if [[ -n "$SUPPRESSION_GITHUB_REPOSITORY" ]]; then
+   [[ "$3" == "$SUPPRESSION_GITHUB_REPOSITORY" ]] || exit 1
+  else
+   [[ "$3" == --json ]] || exit 1
+  fi
+  printf '%s\n' "$ISSUE_HOST"
+  ;;
+ "api user")
+  [[ "$CI" != true && "${3:-}" == --hostname && "${4:-}" == "$ISSUE_HOST" ]] || exit 1
+  printf '%s\n' "$ISSUE_CREATOR"
+  ;;
+ "issue list")
+  while [[ "$1" != --jq ]]; do shift; done
+  jq -r "$2 // empty" "$ISSUE_STATE"
+  ;;
+ "issue create")
+  while [[ "$1" != --body-file ]]; do shift; done
+  jq --arg creator "$ISSUE_CREATOR" --rawfile body "$2" '. + [{number:123,author:{login:$creator},body:$body}]' "$ISSUE_STATE" > "$ISSUE_STATE.tmp"
+  mv "$ISSUE_STATE.tmp" "$ISSUE_STATE"
+  printf '%s\n' https://github.com/example/repo/issues/123
+  ;;
+ "issue comment") [[ "$3" == 123 ]] ;;
+ *) exit 1 ;;
+esac
+`, 0o755)
+			env := []string{"GH_BIN=" + ghPath, "SUPPRESSION_TRACKING_MODE=track", "CI=" + fmt.Sprint(tc.ci), "GITHUB_ACTIONS=" + fmt.Sprint(tc.ci), "ISSUE_STATE=" + statePath, "ISSUE_CREATOR=" + creator, "ISSUE_HOST=" + tc.host, "SUPPRESSION_GITHUB_REPOSITORY=" + tc.repo, "GITHUB_REPOSITORY="}
+			for _, want := range []string{"Opened GitHub tracking issue", "Updated GitHub tracking issue #123"} {
+				output, err := runSuppressionCheckWithEnv(repoDir, env...)
+				if err != nil || !strings.Contains(output, want) {
+					t.Fatalf("want %q, error %v, output:\n%s", want, err, output)
+				}
+			}
+			var finalIssues []json.RawMessage
+			if err := json.Unmarshal([]byte(readFile(t, statePath)), &finalIssues); err != nil {
+				t.Fatal(err)
+			}
+			if len(finalIssues) != 2 {
+				t.Fatalf("want public issue and one tracker, got %d", len(finalIssues))
+			}
+		})
+	}
+}
+
 func TestInlineSuppressionCheckIgnoresCodeSideAssignmentsBeforeMarker(t *testing.T) {
 	t.Parallel()
 
@@ -310,7 +387,7 @@ func TestInlineSuppressionCheckIgnoresCodeSideAssignmentsBeforeMarker(t *testing
 	content := "package main\n\nfunc main() {\n\towner := service //" + marker +
 		" // rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), content)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir,
 		"GH_BIN="+ghPath,
@@ -352,7 +429,7 @@ func TestInlineSuppressionCheckFailsClosedWhenTrackingIssueCannotBeCreated(t *te
 	repoDir := newInlineSuppressionRepo(t)
 	ghPath, _ := newMockGH(t)
 	writeFile(t, filepath.Join(repoDir, mainGoPath), mainGoWithTrackedSuppression("nolint:staticcheck"))
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir,
 		"GH_BIN="+ghPath,
@@ -390,7 +467,7 @@ func TestInlineSuppressionCheckTracksDuplicateSuppressionsSeparately(t *testing.
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	source := "package main\n\nfunc main() {\n\t_ = 1 //" + "nolint:staticcheck // rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n\t_ = 1 //" + "nolint:staticcheck // rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), source)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -435,51 +512,65 @@ func TestInlineSuppressionCheckReadsOccurrencesFromThePRHeadNotTheMergeCommit(t 
 
 	base := "package main\n\nfunc main() {\n\tx := 1\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), base)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "base")
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "base")
 	baseSHA := strings.TrimSpace(testutil.GitOutput(t, repoDir, "rev-parse", "HEAD"))
 
-	runCommand(t, repoDir, "git", "checkout", "-b", "pr")
+	testutil.RunGit(t, repoDir, "checkout", "-b", "pr")
 	prContent := "package main\n\nfunc main() {\n\tx := 1\n" + line + "\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), prContent)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "pr adds its own suppression")
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "pr adds its own suppression")
+	prHeadSHA := strings.TrimSpace(testutil.GitOutput(t, repoDir, "rev-parse", "HEAD"))
 
-	runCommand(t, repoDir, "git", "checkout", "main")
+	testutil.RunGit(t, repoDir, "checkout", "main")
 	mainContent := "package main\n\nfunc main() {\n" + line + "\n\tx := 1\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), mainContent)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "main independently adds an identical suppression")
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "main independently adds an identical suppression")
 
-	runCommand(t, repoDir, "git", "merge", "--no-edit", "pr")
+	testutil.RunGit(t, repoDir, "merge", "--no-edit", "pr")
 
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
+	mergeSHA := strings.TrimSpace(testutil.GitOutput(t, repoDir, "rev-parse", "HEAD"))
 	output, err := runSuppressionCheckWithEnv(repoDir,
 		"SUPPRESSION_BASE="+baseSHA,
 		"SUPPRESSION_TRACKING_OUTPUT="+outputPath,
 		"GITHUB_EVENT_NAME=pull_request",
+		"PR_HEAD_SHA="+prHeadSHA,
+		"GITHUB_SHA="+mergeSHA,
+		"SUPPRESSION_GITHUB_REPOSITORY=owner/repo",
 	)
 	if err != nil {
 		t.Fatalf("expected the merge-commit scan to pass, output:\n%s", output)
 	}
 
 	records := readSuppressionRecords(t, outputPath)
-	if len(records.Suppressions) != 2 {
-		t.Fatalf("expected two suppression records (one per branch's addition), got %#v", records.Suppressions)
+	if len(records.Suppressions) != 1 {
+		t.Fatalf("expected only the PR-head suppression, got %#v", records.Suppressions)
+	}
+	record := records.Suppressions[0]
+	wantSourceSuffix := "/blob/" + prHeadSHA + "/main.go#L5"
+	if record.File != mainGoPath || record.Line != 5 || !strings.HasSuffix(record.Source, wantSourceSuffix) || record.Content != line || record.Fingerprint != suppressionFingerprint(mainGoPath, line, 1) {
+		t.Fatalf("record does not match the PR-head tree: %#v", record)
 	}
 
-	prFingerprint := suppressionFingerprint(mainGoPath, line, 1)
-	found := false
-	for _, record := range records.Suppressions {
-		if record.Fingerprint == prFingerprint {
-			found = true
-		}
-		if record.Fingerprint == suppressionFingerprint(mainGoPath, line, 2) {
-			t.Fatalf("a record used the occurrence-2 fingerprint, meaning it counted main's independent addition against the PR's own occurrence: %#v", records.Suppressions)
-		}
+	// The current base tip is the first merge parent, but coordinates must
+	// still come from the PR head and its merge base with that tip.
+	output, err = runSuppressionCheckWithEnv(repoDir,
+		"SUPPRESSION_BASE=HEAD^1",
+		"SUPPRESSION_TRACKING_OUTPUT="+outputPath,
+		"GITHUB_EVENT_NAME=pull_request",
+		"PR_HEAD_SHA="+prHeadSHA,
+		"GITHUB_SHA="+mergeSHA,
+		"SUPPRESSION_GITHUB_REPOSITORY=owner/repo",
+	)
+	if err != nil {
+		t.Fatalf("expected current-base scan to pass, output:\n%s", output)
 	}
-	if !found {
-		t.Fatalf("expected a record with the PR's own occurrence-1 fingerprint %s, got %#v", prFingerprint, records.Suppressions)
+	currentBaseRecords := readSuppressionRecords(t, outputPath)
+	if len(currentBaseRecords.Suppressions) != 1 || currentBaseRecords.Suppressions[0] != record {
+		t.Fatalf("current-base records differ from PR-head coordinates: %#v", currentBaseRecords.Suppressions)
 	}
 }
 
@@ -496,30 +587,37 @@ func TestInlineSuppressionCheckIgnoresOrdinaryLocalMergeCommits(t *testing.T) {
 	// outright under pipefail instead of falling back to the working tree.
 	repoDir := newInlineSuppressionRepo(t)
 	writeFile(t, filepath.Join(repoDir, mainGoPath), "package main\n\nfunc main() {\n\tx := 1\n}\n")
-	runCommand(t, repoDir, "git", "add", mainGoPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "base")
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "base")
 	baseSHA := strings.TrimSpace(testutil.GitOutput(t, repoDir, "rev-parse", "HEAD"))
 
-	runCommand(t, repoDir, "git", "checkout", "-b", "topic")
+	testutil.RunGit(t, repoDir, "checkout", "-b", "topic")
 	marker := "nolint:staticcheck"
 	line := "\t_ = 1 //" + marker + " // rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard"
 	topicContent := "package main\n\nfunc topic() {\n" + line + "\n}\n"
 	topicPath := "topic.go"
 	writeFile(t, filepath.Join(repoDir, topicPath), topicContent)
-	runCommand(t, repoDir, "git", "add", topicPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "topic adds its own suppression in a topic-only file")
+	testutil.RunGit(t, repoDir, "add", topicPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "topic adds its own suppression in a topic-only file")
 
-	runCommand(t, repoDir, "git", "checkout", "main")
+	testutil.RunGit(t, repoDir, "checkout", "main")
 	writeFile(t, filepath.Join(repoDir, mainGoPath), "package main\n\nfunc main() {\n\tx := 2\n}\n")
-	runCommand(t, repoDir, "git", "add", mainGoPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "main advances independently")
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "main advances independently")
 
-	runCommand(t, repoDir, "git", "checkout", "topic")
-	runCommand(t, repoDir, "git", "merge", "--no-edit", "main")
+	testutil.RunGit(t, repoDir, "checkout", "topic")
+	testutil.RunGit(t, repoDir, "merge", "--no-edit", "main")
+	prHeadSHA := strings.TrimSpace(testutil.GitOutput(t, repoDir, "rev-parse", "HEAD"))
 
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
-	// Deliberately not setting GITHUB_EVENT_NAME, simulating a local run.
-	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_BASE="+baseSHA, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
+	// This PR's actual head is itself an ordinary branch merge. Its second
+	// parent must not be mistaken for GitHub's synthetic merge head.
+	output, err := runSuppressionCheckWithEnv(repoDir,
+		"SUPPRESSION_BASE="+baseSHA,
+		"SUPPRESSION_TRACKING_OUTPUT="+outputPath,
+		"GITHUB_EVENT_NAME=pull_request",
+		"PR_HEAD_SHA="+prHeadSHA,
+	)
 	if err != nil {
 		t.Fatalf("expected a local merge-commit scan to fall back to the working tree and pass, output:\n%s", output)
 	}
@@ -557,12 +655,12 @@ func TestInlineSuppressionCheckCountsPreExistingOccurrenceOutsideTheDiff(t *test
 	// in this zero-context diff, or the two fingerprints would disagree.
 	baseline := "package main\n\nfunc main() {\n" + line + "\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), baseline)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "pre-existing suppression")
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "pre-existing suppression")
 
 	withSecond := "package main\n\nfunc main() {\n" + line + "\n" + line + "\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), withSecond)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -602,7 +700,7 @@ func TestInlineSuppressionCheckSurvivesOccurrenceCountingInALargeFile(t *testing
 		builder.WriteString("// filler line to force a large enough file to fill the pipe buffer\n")
 	}
 	writeFile(t, filepath.Join(repoDir, mainGoPath), builder.String())
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -635,12 +733,12 @@ func TestInlineSuppressionCheckReadsStagedOccurrencesFromTheIndex(t *testing.T) 
 	// and must be assigned occurrence 2.
 	baseline := "package main\n\nfunc main() {\n" + line + "\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), baseline)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "pre-existing suppression")
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "pre-existing suppression")
 
 	staged := "package main\n\nfunc main() {\n" + line + "\n" + line + "\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), staged)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	// Then edit the working tree only (no re-staging) so the committed,
 	// pre-existing first occurrence no longer matches there. If occurrence
@@ -683,7 +781,7 @@ func TestInlineSuppressionCheckAllowsDocumentationMentions(t *testing.T) {
 	repoDir := newInlineSuppressionRepo(t)
 	docContent := "# Policy\n\nDo not add `" + "//" + "nolint` or `" + "//" + "nosec` markers in source files.\n"
 	writeFile(t, filepath.Join(repoDir, "docs", "policy.md"), docContent)
-	runCommand(t, repoDir, "git", "add", "docs/policy.md")
+	testutil.RunGit(t, repoDir, "add", "docs/policy.md")
 
 	output, err := runSuppressionCheck(repoDir)
 	if err != nil {
@@ -722,7 +820,7 @@ func TestInlineSuppressionCheckDetectsMarkerImmediatelyAfterAClosedString(t *tes
 	line := "\t_ = \"done\" //" + marker + " // rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard"
 	source := "package main\n\nfunc main() {\n" + line + "\n}\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), source)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -735,14 +833,14 @@ func TestInlineSuppressionCheckDetectsMarkerImmediatelyAfterAClosedString(t *tes
 	}
 }
 
-func assertSuppressionDetectedForNarrowSingleQuoteSource(t *testing.T, path string, wrapperStart string, wrapperEnd string, line string) {
+func assertSuppressionDetectedForNarrowSingleQuoteSource(t *testing.T, path, wrapperStart, wrapperEnd, line string) {
 	t.Helper()
 
 	repoDir := newInlineSuppressionRepo(t)
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	source := wrapperStart + "\n" + line + "\n" + wrapperEnd + "\n"
 	writeFile(t, filepath.Join(repoDir, path), source)
-	runCommand(t, repoDir, "git", "add", path)
+	testutil.RunGit(t, repoDir, "add", path)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -804,7 +902,7 @@ func TestInlineSuppressionCheckDetectsMarkerAfterAMultilineTemplateLiteral(t *te
 		"eslint-disable-line rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n"
 	jsPath := "main.js"
 	writeFile(t, filepath.Join(repoDir, jsPath), source)
-	runCommand(t, repoDir, "git", "add", jsPath)
+	testutil.RunGit(t, repoDir, "add", jsPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -832,8 +930,8 @@ func TestInlineSuppressionCheckSeedsQuoteStateAcrossADiffContextGap(t *testing.T
 	jsPath := "tpl.js"
 	base := "package main\n\nvar tpl = `line1\nline2\nline3\nline4\ntail`;\n"
 	writeFile(t, filepath.Join(repoDir, jsPath), base)
-	runCommand(t, repoDir, "git", "add", jsPath)
-	runCommand(t, repoDir, "git", "commit", "-m", "add template literal")
+	testutil.RunGit(t, repoDir, "add", jsPath)
+	testutil.RunGit(t, repoDir, "commit", "-m", "add template literal")
 
 	changed := "package main\n\nvar tpl = `line1\nline2\nline3\nline4\ntail`; //" +
 		"eslint-disable-line rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n"
@@ -850,12 +948,12 @@ func TestInlineSuppressionCheckSeedsQuoteStateAcrossADiffContextGap(t *testing.T
 	}
 }
 
-func assertSuppressionCheckPassesForSourceNamed(t *testing.T, filename string, source string) {
+func assertSuppressionCheckPassesForSourceNamed(t *testing.T, filename, source string) {
 	t.Helper()
 
 	repoDir := newInlineSuppressionRepo(t)
 	writeFile(t, filepath.Join(repoDir, filename), source)
-	runCommand(t, repoDir, "git", "add", filename)
+	testutil.RunGit(t, repoDir, "add", filename)
 
 	output, err := runSuppressionCheck(repoDir)
 	if err != nil {
@@ -879,13 +977,13 @@ func TestInlineSuppressionCheckRequiresAFreeStandingHashInAHashOnlyLanguage(t *t
 	assertSuppressionCheckPassesForSourceNamed(t, "build.sh", "echo foo#nolint\n")
 }
 
-func assertSuppressionDetectedForFileAndLine(t *testing.T, filename string, line string) {
+func assertSuppressionDetectedForFileAndLine(t *testing.T, filename, line string) {
 	t.Helper()
 
 	repoDir := newInlineSuppressionRepo(t)
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	writeFile(t, filepath.Join(repoDir, filename), line)
-	runCommand(t, repoDir, "git", "add", filename)
+	testutil.RunGit(t, repoDir, "add", filename)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -895,6 +993,27 @@ func assertSuppressionDetectedForFileAndLine(t *testing.T, filename string, line
 	records := readSuppressionRecords(t, outputPath)
 	if len(records.Suppressions) != 1 {
 		t.Fatalf("expected one suppression record, got %#v", records.Suppressions)
+	}
+}
+
+func assertSuppressionDetectedWithContext(t *testing.T, filename, before, after, wantContent string) {
+	t.Helper()
+
+	repoDir := newInlineSuppressionRepo(t)
+	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
+	writeFile(t, filepath.Join(repoDir, filename), before)
+	testutil.RunGit(t, repoDir, "add", filename)
+	testutil.RunGit(t, repoDir, "commit", "-m", "add context source")
+	writeFile(t, filepath.Join(repoDir, filename), after)
+	testutil.RunGit(t, repoDir, "add", filename)
+
+	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
+	if err != nil {
+		t.Fatalf("expected context-seeded suppression to be detected, output:\n%s", output)
+	}
+	records := readSuppressionRecords(t, outputPath)
+	if len(records.Suppressions) != 1 || records.Suppressions[0].Content != wantContent {
+		t.Fatalf("expected one record for %q, got %#v", wantContent, records.Suppressions)
 	}
 }
 
@@ -942,7 +1061,7 @@ func TestInlineSuppressionCheckNormalizesCRLFLineEndings(t *testing.T) {
 	line := "value := unsafe() //nolint:staticcheck // rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard"
 	source := "package main\r\n\r\nfunc main() {\r\n\t" + line + "\r\n}\r\n"
 	writeFile(t, filepath.Join(repoDir, mainGoPath), source)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -972,7 +1091,7 @@ func TestInlineSuppressionCheckDetectsMarkerOnLineAfterCommentContainingApostrop
 	repoDir := newInlineSuppressionRepo(t)
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	writeFile(t, filepath.Join(repoDir, mainGoPath), source)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -1013,6 +1132,320 @@ func TestInlineSuppressionCheckDetectsMarkerWithoutLeadingWhitespace(t *testing.
 	assertSuppressionDetectedForLine(t, line)
 }
 
+func TestInlineSuppressionCheckDetectsAdjacentCommentsAfterGoLabels(t *testing.T) {
+	t.Parallel()
+
+	// A Go label may be immediately followed by a slash-style comment. This
+	// is distinct from a URL scheme, which remains covered by the URL control.
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "retry://nolint:staticcheck // rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+	// The detector already supports block-style suppression comments, so the
+	// label rule must preserve that prefix too.
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "retry:/*nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "goto retry; retry://nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "réessayer://nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "case 1://nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "default:/*nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+	assertSuppressionCheckPassesForSourceNamed(t, "retry.go", "// docs http://nolint.example.test\n")
+	assertSuppressionCheckPassesForSourceNamed(t, "retry.go", "retry:// docs http://nolint.example.test\n")
+	assertSuppressionCheckPassesForSourceNamed(t, "retry.go", "/* docs http://nolint.example.test */ _ = 1\n")
+	assertSuppressionCheckPassesForSourceNamed(t, "retry.go", "retry:/* docs http://nolint.example.test */ _ = 1\n")
+	assertSuppressionCheckPassesForSourceNamed(t, "retry.go", "/* docs begin\nhttp://nolint.example.test\n*/\n")
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "/* docs begin\n*/\nretry://nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "retry:// don't use this path\nvalue := unsafe() //nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+}
+
+func goColonCaseVariantLines() []string {
+	return []string{"retry://NOLINT", "réessayer:/*NoSoNaR", "default:/**NOSEC"}
+}
+
+func TestInlineSuppressionCheckDetectsCaseVariantGoColonMarkers(t *testing.T) {
+	t.Parallel()
+	for _, source := range goColonCaseVariantLines() {
+		t.Run(source, func(t *testing.T) {
+			t.Parallel()
+			repoDir := newInlineSuppressionRepo(t)
+			writeFile(t, filepath.Join(repoDir, "retry.go"), source+"\n")
+			testutil.RunGit(t, repoDir, "add", "retry.go")
+			out, err := runSuppressionCheck(repoDir)
+			if err == nil || !strings.Contains(out, "Missing inline suppression tracking metadata") {
+				t.Fatalf("expected missing-metadata rejection, got %v: %s", err, out)
+			}
+			line := source + " rationale=temporary scanner false positive; owner=@security; remove-when=analyzer fixed"
+			writeFile(t, filepath.Join(repoDir, "retry.go"), line+"\n")
+			testutil.RunGit(t, repoDir, "add", "retry.go")
+			outputPath := filepath.Join(repoDir, "records.json")
+			out, err = runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
+			if err != nil {
+				t.Fatalf("expected tracked marker to pass, got %v: %s", err, out)
+			}
+			records := readSuppressionRecords(t, outputPath).Suppressions
+			if len(records) != 1 || records[0].Content != line || records[0].Fingerprint != suppressionFingerprint("retry.go", line, 1) {
+				t.Fatalf("original marker content/fingerprint not preserved: %#v", records)
+			}
+		})
+	}
+}
+
+func TestInlineSuppressionCheckDetectsCommentsAfterShellOperators(t *testing.T) {
+	t.Parallel()
+	assertSuppressionDetectedForFileAndLine(t, "build.sh", "echo hi;#nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+	assertSuppressionCheckPassesForSourceNamed(t, "build.sh", "echo hi\\;#nolint\n")
+	assertSuppressionDetectedForFileAndLine(t, "build.sh", "echo hi\\\\;#nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n")
+}
+
+func TestInlineSuppressionCheckKeepsIndependentGoLexicalState(t *testing.T) {
+	t.Parallel()
+
+	marker := "nolint rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard"
+	// The block opener is line-comment prose. It cannot suppress the real
+	// colon-adjacent marker on the next physical line.
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "// docs /*\nretry://"+marker+"\n")
+	// An apostrophe inside block prose cannot leak quote state past the close.
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", "/* don't treat this as a quote\n*/\nretry://"+marker+"\n")
+
+	// Raw-string backslashes are literal. The closing backtick ends the raw
+	// string, so the following grammar-valid Go label is a real marker.
+	rawClosed := "package retry\n\nfunc f() {\nraw := `literal backslash \\\\\\nclosed`\nretry://" + marker + "\n}\n"
+	assertSuppressionDetectedForFileAndLine(t, "retry.go", rawClosed)
+	assertSuppressionDetectedWithContext(t, "retry.go", "// docs /*\nold\n", "// docs /*\nretry://"+marker+"\n", "retry://"+marker)
+	assertSuppressionDetectedWithContext(t, "retry.go", "package retry\n\nfunc f() {\nraw := `literal backslash \\\\\\nclosed`\nold\n}\n", "package retry\n\nfunc f() {\nraw := `literal backslash \\\\\\nclosed`\nretry://"+marker+"\n}\n", "retry://"+marker)
+	assertSuppressionCheckPassesForSourceNamed(t, "retry.go", "package retry\n\nfunc f() {\nraw := `http://nolint.example.test`\n_ = raw\n}\n")
+	assertSuppressionCheckPassesForSourceNamed(t, "retry.go", "package retry\n\nfunc f() {\ns := \"http://nolint.example.test and \\\\\"quoted\\\\\"\"\nr := '/'\n_, _ = s, r\n}\n")
+}
+
+type shellBoundaryCase struct {
+	name, prefix, target, suffix string
+	wantComment                  bool
+}
+
+func quotedShellMarkerCaseVariants() []string {
+	return []string{"printf hi;#NOLINT", "printf hi;#NoSoNaR", "printf hi;#NOSEC"}
+}
+
+func TestInlineSuppressionCheckDetectsQuotedShellMarkerCaseVariants(t *testing.T) {
+	t.Parallel()
+	for _, line := range quotedShellMarkerCaseVariants() {
+		assertSuppressionDetectedForFileAndLine(t, "build.sh", "v=\"$(\n"+line+" rationale=temporary parser false positive; owner=@security; remove-when=parser fixed\n)\"\n")
+	}
+}
+
+func TestInlineSuppressionCheckDoesNotCarryShellMarkerIntoGoFile(t *testing.T) {
+	t.Parallel()
+	repoDir := newInlineSuppressionRepo(t)
+	marker := "nolint rationale=temporary parser false positive; owner=@security; remove-when=parser fixed"
+	writeFile(t, filepath.Join(repoDir, "a.sh"), "#"+marker+"\n")
+	writeFile(t, filepath.Join(repoDir, "z.go"), "package p\nvar text = \"//"+marker+"\"\n")
+	testutil.RunGit(t, repoDir, "add", "a.sh", "z.go")
+	outputPath := filepath.Join(repoDir, "records.json")
+	out, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
+	if err != nil {
+		t.Fatalf("scanner failed: %v: %s", err, out)
+	}
+	records := readSuppressionRecords(t, outputPath).Suppressions
+	if len(records) != 1 || records[0].File != "a.sh" {
+		t.Fatalf("expected only the real shell comment, got %#v", records)
+	}
+}
+
+func subshellBoundaryCases() []shellBoundaryCase {
+	return []shellBoundaryCase{
+		{"subshell case literal suffix", "", "v=$( ( case x in x) printf hi;; esac ) )#", "", false},
+		{"subshell case comment", "v=$( ( case x in\n", "x)#", "printf hi;; esac ) )\n", true},
+		{"subshell optional pattern comment", "v=$( ( case x in\n", "(x)#", "printf hi;; esac ) )\n", true},
+		{"subshell optional pattern suffix", "", "v=$( ( case x in (x) printf hi;; esac ) )#", "", false},
+		{"subshell case arguments", "", "v=$( ( printf %s case in x ) )#", "", false},
+		{"subshell nested case suffix", "", "v=$( ( ( case x in x) printf hi;; esac ) ) )#", "", false},
+		{"subshell multiline case suffix", "v=$( (\ncase x in\nx) printf hi;;\nesac\n)\n", ")#", "", false},
+		{"subshell group close comment", "v=$( ( case x in x) printf hi;; esac\n", ")#", ")\n", true},
+	}
+}
+
+func esacBoundaryCases() []shellBoundaryCase {
+	return []shellBoundaryCase{
+		{"esac subject", "v=$(case esac in\n", "x)#", ":;; esac)\n", true},
+		{"esac argument", "v=$(case y in x) printf esac;;\n", "y)#", "printf hi;; esac)\n", true},
+		{"esac empty case", "", "v=$(case x in esac)#", "", false},
+		{"esac last arm without terminator", "", "v=$(case x in x) printf hi; esac)#", "", false},
+		{"esac alternative pattern", "v=$(case esac in\n", "x|esac)#", "printf hi;; esac)\n", true},
+		{"esac optional pattern", "v=$(case esac in\n", "(esac)#", "printf hi;; esac)\n", true},
+		{"esac quoted subject", "v=$(case 'esac' in\n", "x)#", ":;; esac)\n", true},
+		{"esac escaped subject", "v=$(case e\\sac in\n", "x)#", ":;; esac)\n", true},
+		{"esac quoted pattern", "v=$(case esac in\n", "\"esac\")#", "printf hi;; esac)\n", true},
+		{"esac escaped pattern", "v=$(case esac in\n", "e\\sac)#", "printf hi;; esac)\n", true},
+	}
+}
+
+func shellBoundaryCases() []shellBoundaryCase {
+	return append([]shellBoundaryCase{
+		{"function body", "value=$(choose() case choice in\n", "choice)#", "printf selected;; esac; choose)\n", true},
+		{"function body with blanks", "value=$(choose \t( ) case choice in\n", "choice)#", "printf selected;; esac; choose)\n", true},
+		{"function body on next line", "value=$(choose ()\ncase choice in\n", "choice)#", "printf selected;; esac; choose)\n", true},
+		{"completed function", "", "value=$(choose() case choice in choice) printf selected;; esac; choose)#", "", false},
+		{"later outer pattern", "value=$(case x in first) case y in inside) :;; esac;;\n", "x)#", "printf selected;; esac)\n", true},
+		{"later outer optional pattern", "value=$(case x in (first) case y in (inside) :;; esac;;\n", "(x)#", "printf selected;; esac)\n", true},
+		{"three nested cases", "value=$(case x in first) case y in middle) case z in inner) :;; esac;; esac;;\n", "x)#", "printf selected;; esac)\n", true},
+		{"nested plus subshell", "value=$(case x in first) (case y in inner) :;; esac);;\n", "x)#", "printf selected;; esac)\n", true},
+		{"inside inner pattern", "value=$(case x in x) case y in\n", "y)#", "printf selected;; esac;; esac)\n", true},
+		{"nested case suffix", "", "value=$(case x in x) case y in y) printf selected;; esac;; other) :;; esac)#", "", false},
+		{"command", "", "v=$(printf hi)#", "", false},
+		{"arithmetic", "", "v=$((1+2))#", "", false},
+		{"nested command", "", "v=$(printf %s $(printf hi))#", "", false},
+		{"nested arithmetic", "", "v=$((1+(2*3)))#", "", false},
+		{"arithmetic in command", "", "v=$(printf %s $((1+2)))#", "", false},
+		{"quoted closer", "", "v=$(printf '%s' ')')#", "", false},
+		{"escaped closer", "", "v=$(printf hi\\))#", "", false},
+		{"parameter in command", "", "v=$(printf %s ${value:-\")\"})#", "", false},
+		{"command in parameter", "", "v=${value:-$(printf hi)}#", "", false},
+		{"parameter literal operator", "", "v=${x:-foo;#", "}\n", false},
+		{"parameter literal grouping", "", "v=${x:-foo(;#", ")}\n", false},
+		{"parameter literal quote carry", "v=${x:-foo;#literal\"\n", "#", "\"}\n", false},
+		{"nested parameter literal operator", "", "v=${x:-${y:-foo;#", "}}\n", false},
+		{"command comment inside parameter", "v=${x:-$(\n", "printf hi;#", ")}\n", true},
+		{"double quoted opener", "", "v=$(printf %s \"(\")#", "", false},
+		{"double quoted closer", "", "v=$(printf %s \")\")#", "", false},
+		{"case in command", "", "v=$(case x in x) printf hi;; esac)#", "", false},
+		{"later case arm comment", "v=$(\ncase y in x) printf no;;\n", "y)#", "printf hi;; esac\n)\n", true},
+		{"multiple case arms literal suffix", "", "v=$(case y in x) printf no;; y) printf hi;; esac)#", "", false},
+		{"embedded hash between expansions", "", "v=$(printf hi)#literal$(printf bye)#", "", false},
+		{"escaped operator before literal hash", "", "v=$(printf a\\;#literal; printf b)#", "", false},
+		{"quoted parameter expansion", "", "v=$(printf %s \"${x:-)}\")#", "", false},
+		{"case words as arguments", "", "v=$(printf %s case in x)#", "", false},
+		{"quoted case word", "", "v=$(ca\"\"se x in y)#", "", false},
+		{"case after empty quoted command", "", "v=$(\"\"; case x in x) printf hi;; esac)#", "", false},
+		{"nested grouping", "", "v=$( (printf hi) )#", "", false},
+		{"group comment", "", "(printf hi)#", "", true},
+		{"case comment", "", "case x in x)#", "printf hi;; esac\n", true},
+		{"list comment", "", "echo hi;#", "", true},
+		{"pipe comment", "", "echo hi|#", "cat\n", true},
+		{"inner comment", "v=$(\n", "printf hi;#", ")\n", true},
+		{"inner group comment", "v=$(\n", "(printf hi)#", ")\n", true},
+		{"outer quoted inner comment", "v=\"$(\n", "printf hi;#", ")\"\n", true},
+		{"outer quoted inner group comment", "v=\"$(\n", "(printf hi);#", ")\"\n", true},
+		{"multiline case pattern", "v=$(\ncase x in\nx) printf hi;;\nesac\n", ")#", "", false},
+		{"continued case keyword", "v=$(\nca\\\nse x in x) printf hi;; esac\n", ")#", "", false},
+		{"continued case argument", "v=$(printf %s ca\\\nse in x\n", ")#", "", false},
+		{"even trailing backslashes", "v=$(\nprintf %s \\\\\ncase x in x) printf hi;; esac\n", ")#", "", false},
+		{"comment trailing backslash", "v=$(\nprintf hi # prose \\\ncase x in x) printf bye;; esac\n", ")#", "", false},
+		{"multiline command", "v=$(\nprintf hi\nprintf there\nprintf again\nprintf end\n", ")#", "", false},
+		{"multiline arithmetic", "v=$((\n1+\n2+\n3+\n4\n", "))#", "", false},
+		{"comment closer ignored", "v=$(\n# ) is comment text\nprintf hi\nprintf there\nprintf end\n", ")#", "", false},
+		{"multiline quoted literal", "v=$(printf hi)#literal\"\n", "#", "\"\n", false},
+		{"ANSI literal escaped apostrophe", "", "value=$'literal\\';#", "'\n", false},
+		{"ANSI closed comment", "", "value=$'literal' ;#", "", true},
+		{"ANSI carried literal", "value=$'literal\\'\n", "#", "'\n", false},
+		{"ANSI carried close comment", "value=$'literal\\'\n", "end';#", "", true},
+		{"escaped dollar POSIX close", "", "value=\\$'literal\\';#", "", true},
+		{"double quoted ANSI opener literal", "", "value=\"$'literal;#", "\"\n", false},
+		{"POSIX escaped apostrophe closes", "", "value='literal\\';#", "", true},
+		{"case after then", "v=$(if true; then case x in\n", "x)#", "printf hi;; esac; fi)\nprintf %s \"$v\"\n", true},
+		{"case after do", "v=$(for x in x; do case x in\n", "x)#", "printf hi;; esac; done)\nprintf %s \"$v\"\n", true},
+		{"case after else", "v=$(if false; then :; else case x in\n", "x)#", "printf hi;; esac; fi)\nprintf %s \"$v\"\n", true},
+		{"case after if", "v=$(if case x in\n", "x)#", "printf hi;; esac; then :; fi)\nprintf %s \"$v\"\n", true},
+		{"case after elif", "v=$(if false; then :; elif case x in\n", "x)#", "printf hi;; esac; then :; fi)\nprintf %s \"$v\"\n", true},
+		{"case after until", "v=$(until case x in\n", "x)#", "printf hi;; esac; do :; done)\nprintf %s \"$v\"\n", true},
+		{"case after while", "v=$(while case x in\n", "x)#", "printf hi; false;; esac; do :; done)\nprintf %s \"$v\"\n", true},
+		{"compound words as arguments", "", "v=$(printf %s then do else if elif while until case in x)#", "", false},
+		{"quoted compound word", "", "v=$(\"then\" case in x)#", "", false},
+		{"escaped compound word", "", "v=$(th\\en case in x)#", "", false},
+		{"case after negation", "v=$(! case x in\n", "x)#", "printf hi;; esac)\n", true},
+		{"case after brace", "v=$({ case x in\n", "x)#", "printf hi;; esac; })\n", true},
+		{"compound case literal suffix", "", "v=$(if true; then case x in x) printf hi;; esac; fi)#", "", false},
+		{"reserved-looking case patterns", "v=$(case do in\n", "then|do)#", "printf hi;; esac)\n", true},
+	}, append(subshellBoundaryCases(), esacBoundaryCases()...)...)
+}
+
+type namedShellBoundary struct {
+	file string
+	shellBoundaryCase
+}
+
+func readShellBoundaryCases(t *testing.T, fixturePath string) []namedShellBoundary {
+	t.Helper()
+	var fixtures []struct {
+		File        string
+		Name        string
+		Prefix      string
+		Target      string
+		Suffix      string
+		WantComment bool
+	}
+	readJSONConfig(t, fixturePath, &fixtures)
+
+	cases := make([]namedShellBoundary, 0, len(fixtures))
+	for _, fixture := range fixtures {
+		cases = append(cases, namedShellBoundary{
+			file: fixture.File,
+			shellBoundaryCase: shellBoundaryCase{
+				name: fixture.Name, prefix: fixture.Prefix, target: fixture.Target,
+				suffix: fixture.Suffix, wantComment: fixture.WantComment,
+			},
+		})
+	}
+	return cases
+}
+
+func shellFileBoundaryCases(t *testing.T) []namedShellBoundary {
+	t.Helper()
+	var cases []namedShellBoundary
+	for _, tc := range shellBoundaryCases() {
+		cases = append(cases, namedShellBoundary{"build.sh", tc})
+	}
+	cases = append(cases, readShellBoundaryCases(t, "scripts/testdata/shell_array_boundaries.json")...)
+	cases = append(cases, readShellBoundaryCases(t, "scripts/testdata/shell_dialect_boundaries.json")...)
+	return append(cases,
+		namedShellBoundary{"build.zsh", shellBoundaryCase{"timed case", "value=$(time case choice in\n", "choice)#", "printf selected;; esac)\n", true}},
+		namedShellBoundary{"build.ksh", shellBoundaryCase{"timed group", "value=$( ( time case choice in\n", "(choice)#", "printf selected;; esac ) )\n", true}},
+		namedShellBoundary{"build.bash", shellBoundaryCase{"timed pipeline", "value=$(:; time -p case choice in\n", "(choice)#", "printf selected;; esac)\n", true}},
+		namedShellBoundary{"build.sh", shellBoundaryCase{"continued timing option", "value=$(time \\\n -p case choice in\n", "(choice)#", "printf selected;; esac)\n", true}},
+		namedShellBoundary{"build.zsh", shellBoundaryCase{"unrecognized timing option", "", "value=$(time -p case x in literal)#", "", false}},
+		namedShellBoundary{"build.bash", shellBoundaryCase{"external time", "", "value=$(command time printf %s case)#", "", false}},
+		namedShellBoundary{"build.sh", shellBoundaryCase{"quoted time", "", "value=$(\"time\" printf %s case)#", "", false}},
+		namedShellBoundary{"build.zsh", shellBoundaryCase{"timed command suffix", "", "value=$(time case x in x) :;; esac)#", "", false}},
+		namedShellBoundary{"build.bash", shellBoundaryCase{"quoted timing option", "", "value=$(printf %s \"time\" \"-p\" case)#", "", false}},
+	)
+}
+
+func TestInlineSuppressionCheckIgnoresShellClosingParenHash(t *testing.T) {
+	t.Parallel()
+	for _, tc := range shellFileBoundaryCases(t) {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repoDir := newInlineSuppressionRepo(t)
+			outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
+			line := tc.target + "nolint rationale=temporary parser false positive; owner=@security; remove-when=parser fixed"
+			writeFile(t, filepath.Join(repoDir, tc.file), tc.prefix+tc.target+"old\n"+tc.suffix)
+			testutil.RunGit(t, repoDir, "add", tc.file)
+			testutil.RunGit(t, repoDir, "commit", "-m", "add shell source")
+			writeFile(t, filepath.Join(repoDir, tc.file), tc.prefix+line+"\n"+tc.suffix)
+			testutil.RunGit(t, repoDir, "add", tc.file)
+			output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
+			if err != nil {
+				t.Fatalf("shell check failed: %v\n%s", err, output)
+			}
+			assertShellSuppressionRecords(t, outputPath, tc.file, line, tc.wantComment)
+		})
+	}
+}
+
+func assertShellSuppressionRecords(t *testing.T, outputPath, file, line string, wantComment bool) {
+	t.Helper()
+	if _, statErr := os.Stat(outputPath); os.IsNotExist(statErr) && !wantComment {
+		return
+	}
+	records := readSuppressionRecords(t, outputPath).Suppressions
+	want := 0
+	if wantComment {
+		want = 1
+	}
+	if len(records) != want {
+		t.Fatalf("got %d records, want %d: %#v", len(records), want, records)
+	}
+	if want == 1 && (records[0].Content != line || records[0].Fingerprint != suppressionFingerprint(file, line, 1)) {
+		t.Fatalf("source content or fingerprint changed: %#v", records[0])
+	}
+}
+
 func TestInlineSuppressionCheckIgnoresPythonFloorDivisionAsACommentPrefix(t *testing.T) {
 	t.Parallel()
 
@@ -1023,7 +1456,7 @@ func TestInlineSuppressionCheckIgnoresPythonFloorDivisionAsACommentPrefix(t *tes
 	source := "value = numerator " + "/" + "/ noqa denominator\n"
 	repoDir := newInlineSuppressionRepo(t)
 	writeFile(t, filepath.Join(repoDir, "calc.py"), source)
-	runCommand(t, repoDir, "git", "add", "calc.py")
+	testutil.RunGit(t, repoDir, "add", "calc.py")
 
 	output, err := runSuppressionCheck(repoDir)
 	if err != nil {
@@ -1041,7 +1474,7 @@ func TestInlineSuppressionCheckDetectsGenuineHashMarkerInAPythonFile(t *testing.
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	line := "value = numerator " + "/" + "/ denominator  # noqa rationale=temporary scanner false positive; owner=@security; remove-when=analyzer handles generated guard\n"
 	writeFile(t, filepath.Join(repoDir, "calc.py"), line)
-	runCommand(t, repoDir, "git", "add", "calc.py")
+	testutil.RunGit(t, repoDir, "add", "calc.py")
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -1092,7 +1525,7 @@ func detectSuppressionFingerprint(t *testing.T, source string) string {
 	repoDir := newInlineSuppressionRepo(t)
 	outputPath := filepath.Join(repoDir, ".artifacts", "inline-suppressions.json")
 	writeFile(t, filepath.Join(repoDir, mainGoPath), source)
-	runCommand(t, repoDir, "git", "add", mainGoPath)
+	testutil.RunGit(t, repoDir, "add", mainGoPath)
 
 	output, err := runSuppressionCheckWithEnv(repoDir, "SUPPRESSION_TRACKING_OUTPUT="+outputPath)
 	if err != nil {
@@ -1138,12 +1571,26 @@ func newInlineSuppressionRepo(t *testing.T) string {
 		t.Fatalf("read script: %v", err)
 	}
 	writeFileMode(t, filepath.Join(scriptDir, "check-inline-suppressions.sh"), string(scriptData), 0o755)
+	trackerData, err := os.ReadFile(filepath.Join(cwd, "inline_suppression_tracker.js"))
+	if err != nil {
+		t.Fatalf("read suppression tracker: %v", err)
+	}
+	writeFile(t, filepath.Join(scriptDir, "inline_suppression_tracker.js"), string(trackerData))
+	cliName := "inline_suppression_tracker_cli.mjs"
+	cliData, err := os.ReadFile(filepath.Join(cwd, cliName))
+	// The regression proof can apply this test to a base with the shell-only checker.
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read suppression tracker CLI: %v", err)
+	}
+	if err == nil {
+		writeFile(t, filepath.Join(scriptDir, cliName), string(cliData))
+	}
 
-	runCommand(t, repoDir, "git", "init", "-b", "main")
-	runCommand(t, repoDir, "git", "config", "user.name", "Test User")
-	runCommand(t, repoDir, "git", "config", "user.email", "test@example.com")
-	runCommand(t, repoDir, "git", "add", "scripts/check-inline-suppressions.sh")
-	runCommand(t, repoDir, "git", "commit", "-m", "baseline")
+	testutil.RunGit(t, repoDir, "init", "-b", "main")
+	testutil.RunGit(t, repoDir, "config", "user.name", "Test User")
+	testutil.RunGit(t, repoDir, "config", "user.email", "test@example.com")
+	testutil.RunGit(t, repoDir, "add", "scripts")
+	testutil.RunGit(t, repoDir, "commit", "-m", "baseline")
 
 	return repoDir
 }
@@ -1160,13 +1607,8 @@ func runSuppressionCheckWithEnv(repoDir string, env ...string) (string, error) {
 	return string(output), err
 }
 
-func runCommand(t *testing.T, dir string, name string, args ...string) string {
+func runCommand(t *testing.T, dir, name string, args ...string) string {
 	t.Helper()
-
-	if name == "git" {
-		testutil.RunGit(t, dir, args...)
-		return ""
-	}
 
 	cmd := exec.Command(name, args...)
 	cmd.Dir = dir
@@ -1185,13 +1627,15 @@ func withoutGitEnv() []string {
 		if strings.HasPrefix(entry, "GIT_") {
 			continue
 		}
-		// This test binary itself runs as a step inside GitHub Actions CI,
-		// so GITHUB_EVENT_NAME is ambiently "pull_request" there even
-		// though these tests aren't simulating that context by default;
-		// leaving it in would leak actual CI state into subprocess runs
-		// that specifically mean to exercise the non-CI (local dev) path.
-		// Tests that do want it set pass it explicitly via env... instead.
-		if strings.HasPrefix(entry, "GITHUB_EVENT_NAME=") {
+		// CI-specific suppression and GitHub values describe the real
+		// checkout, not these fixture repositories. Tests set only the
+		// values they intend to model and otherwise exercise the local path.
+		if strings.HasPrefix(entry, "SUPPRESSION_") ||
+			strings.HasPrefix(entry, "GITHUB_EVENT_NAME=") ||
+			strings.HasPrefix(entry, "GITHUB_SHA=") ||
+			strings.HasPrefix(entry, "GITHUB_REPOSITORY=") ||
+			strings.HasPrefix(entry, "GITHUB_SERVER_URL=") ||
+			strings.HasPrefix(entry, "PR_HEAD_SHA=") {
 			continue
 		}
 		filtered = append(filtered, entry)
@@ -1199,7 +1643,7 @@ func withoutGitEnv() []string {
 	return filtered
 }
 
-func writeFile(t *testing.T, path string, content string) {
+func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	writeFileMode(t, path, content, 0o644)
 }
@@ -1214,41 +1658,9 @@ func readFile(t *testing.T, path string) string {
 	return string(content)
 }
 
-func writeFileMode(t *testing.T, path string, content string, mode os.FileMode) {
+func writeFileMode(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatalf("mkdir %s: %v", dir, err)
-	}
-	tempFile, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
-	if err != nil {
-		t.Fatalf("create temp file for %s: %v", path, err)
-	}
-	tempPath := tempFile.Name()
-	t.Cleanup(func() {
-		if err := os.Remove(tempPath); err != nil && !os.IsNotExist(err) {
-			t.Errorf("remove temp file %s: %v", tempPath, err)
-		}
-	})
-	if _, err := tempFile.WriteString(content); err != nil {
-		if closeErr := tempFile.Close(); closeErr != nil {
-			t.Fatalf("write %s: %v; close after write failure: %v", tempPath, err, closeErr)
-		}
-		t.Fatalf("write %s: %v", tempPath, err)
-	}
-	if err := tempFile.Chmod(mode); err != nil {
-		if closeErr := tempFile.Close(); closeErr != nil {
-			t.Fatalf("chmod %s: %v; close after chmod failure: %v", tempPath, err, closeErr)
-		}
-		t.Fatalf("chmod %s: %v", tempPath, err)
-	}
-	if err := tempFile.Close(); err != nil {
-		t.Fatalf("close %s: %v", tempPath, err)
-	}
-	if err := os.Rename(tempPath, path); err != nil {
-		t.Fatalf("rename %s to %s: %v", tempPath, path, err)
-	}
+	testutil.MustInstallFile(t, path, content, mode)
 }
 
 func newMockGH(t *testing.T) (string, string) {
@@ -1276,6 +1688,16 @@ if [ -n "$body_file" ] && [ -f "$body_file" ]; then
 	cat "$body_file" >> "` + logPath + `"
 fi
 
+if [ "$1" = "repo" ] && [ "$2" = "view" ]; then
+	printf '%s\n' "github.com"
+	exit 0
+fi
+
+if [ "$1" = "api" ] && [ "$2" = "user" ]; then
+	printf '%s\n' "interactive-user"
+	exit 0
+fi
+
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
 	printf '%s\n' "${GH_MOCK_EXISTING_ISSUE:-}"
 	exit 0
@@ -1297,4 +1719,9 @@ exit 1
 `
 	writeFileMode(t, scriptPath, script, 0o755)
 	return scriptPath, logPath
+}
+
+func TestInlineSuppressionCheckIgnoresANSIQuotedMarker(t *testing.T) {
+	t.Parallel()
+	assertSuppressionCheckPassesForSourceNamed(t, "build.bash", "value=$'literal\\';#nolint'\n")
 }
